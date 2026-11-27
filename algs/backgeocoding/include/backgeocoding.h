@@ -14,12 +14,15 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "dem_property.h"
+#include "cuda_ptr.h"
 #include "dem_type.h"
 #include "extended_amount_computation.h"
 #include "kernel_array.h"
@@ -46,6 +49,7 @@ struct CoreComputeParams {
     // I phase and Q pahse
     float* device_i_results;
     float* device_q_results;
+    cudaStream_t stream = nullptr;
 };
 
 /**
@@ -65,9 +69,10 @@ public:
 
     void CoreCompute(const CoreComputeParams& params) const;
     Rectangle PositionCompute(int m_burst_index, int s_burst_index, Rectangle master_area, double* device_x_points,
-                              double* device_y_points);
+                              double* device_y_points, cudaStream_t stream = nullptr, cudaMemPool_t pool = nullptr);
 
-    AzimuthAndRangeBounds ComputeExtendedAmount(int x_0, int y_0, int w, int h);
+    AzimuthAndRangeBounds ComputeExtendedAmount(int x_0, int y_0, int w, int h, cudaStream_t stream = nullptr,
+                                               cudaMemPool_t pool = nullptr);
     int ComputeBurstOffset();
 
     [[nodiscard]] int GetNrOfBursts() const { return master_utils_->subswath_.at(0)->num_of_bursts_; }
@@ -76,6 +81,20 @@ public:
     [[nodiscard]] int GetBurstOffset() const { return slave_burst_offset_; }
     [[nodiscard]] s1tbx::Sentinel1Utils* GetMasterUtils() const { return master_utils_.get(); }
     [[nodiscard]] s1tbx::Sentinel1Utils* GetSlaveUtils() const { return slave_utils_.get(); }
+
+    /** Set the interpolation launch policy before starting tile workers. */
+    void SetKeepTriangleCountOnDevice(bool enabled) { keep_triangle_count_on_device_ = enabled; }
+    /** Set the control-point kernel's launch layout before starting tile workers. */
+    void SetContiguousPositionColumns(bool enabled) { contiguous_position_columns_ = enabled; }
+    /** Set a stable winner when multiple triangles cover the same sample. */
+    void SetDeterministicTriangleOwnership(bool enabled) { deterministic_triangle_ownership_ = enabled; }
+    /** Emit optional CPU triangulation markers in a profiling run. */
+    void SetProfilePositionStages(bool enabled) { profile_position_stages_ = enabled; }
+    /** Select the cell-constrained CUDA mesh instead of global CPU Delaunay. */
+    void SetUseConstrainedMesh(bool enabled) { use_constrained_mesh_ = enabled; }
+    /** Omit coordinates used only by the post-interpolation elevation check when masking is off. */
+    void SetSkipUnusedElevationCoordinates(bool enabled) { skip_unused_elevation_coordinates_ = enabled; }
+    void SetSharedPositionWidth(int width) { shared_position_width_ = width; }
 
     void SetElevationData(const float* egm96_device_array, PointerArray dem_tiles,
                           bool mask_out_area_without_elevation, const dem::Property* device_dem_properties,
@@ -113,12 +132,25 @@ private:
     std::vector<dem::Property> dem_properties_;
     dem::Type dem_type_;
     bool mask_out_area_without_elevation_ = true;
+    bool keep_triangle_count_on_device_ = false;
+    bool contiguous_position_columns_ = false;
+    bool deterministic_triangle_ownership_ = false;
+    bool profile_position_stages_ = false;
+    bool use_constrained_mesh_ = false;
+    cuda::DeviceBuffer<snapengine::OrbitStateVectorComputation> reference_cache_, secondary_cache_;
+    bool measure_solver_ = false;
+    // An entry lives from the first tile to arrive at a range boundary until its neighbor takes it.
+    struct SharedPositionTile;
+    int shared_position_width_ = 0;
+    std::mutex position_mutex_;
+    std::map<std::pair<int, int>, std::shared_ptr<SharedPositionTile>> position_boundaries_;
+    bool skip_unused_elevation_coordinates_ = false;
 
     std::vector<double> ComputeImageGeoBoundary(s1tbx::SubSwathInfo* sub_swath, int burst_index, int x_min, int x_max,
                                                 int y_min, int y_max);
     bool ComputeSlavePixPos(int m_burst_index, int s_burst_index, Rectangle master_area,
                             AzimuthAndRangeBounds az_rg_bounds, CoordMinMax* coord_min_max, double* device_x_points,
-                            double* device_y_points);
+                            double* device_y_points, cudaStream_t stream, cudaMemPool_t pool);
     void PrepareToComputeBody();
 };
 

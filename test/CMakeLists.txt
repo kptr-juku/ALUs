@@ -33,6 +33,7 @@ list(APPEND TEST_SOURCES
         src/metadata_attribute_test.cc
         src/delaunay_test.cc
         src/triangular_interpolation_test.cc
+        src/backgeocoding_position_test.cc
         src/burst_indices_test.cc
         src/burst_indices_kernels.cu
         # src/compute_burst_offset_test.cc

@@ -15,16 +15,26 @@
 #include "backgeocoding.h"
 
 #include <cuda_runtime.h>
+#include <array>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include <boost/numeric/conversion/cast.hpp>
 
+#if __has_include(<nvtx3/nvToolsExt.h>)
+#include <nvtx3/nvToolsExt.h>
+#endif
+
 #include "backgeocoding_constants.h"
+#include "alus_log.h"
 #include "backgeocoding_geometry.h"
 #include "bilinear_computation.h"
 #include "burst_offset_computation.h"
+#include "constrained_delaunay.h"
+#include "cuda_copies.h"
+#include "cuda_scratch_buffer.h"
 #include "cuda_util.h"
 #include "delaunay_triangulator.h"
 #include "deramp_demod_computation.h"
@@ -37,6 +47,56 @@
 #include "triangular_interpolation_computation.h"
 
 namespace alus::backgeocoding {
+namespace {
+
+/** Annotate only the CPU geometry work, excluding transfers and kernel waits. */
+class TriangulationProfileRange {
+public:
+    explicit TriangulationProfileRange([[maybe_unused]] bool enabled) {
+#if __has_include(<nvtx3/nvToolsExt.h>)
+        enabled_ = enabled;
+        if (enabled_) {
+            nvtxRangePushA("Backgeocoding / CPU Delaunay");
+        }
+#endif
+    }
+    ~TriangulationProfileRange() {
+#if __has_include(<nvtx3/nvToolsExt.h>)
+        if (enabled_) {
+            nvtxRangePop();
+        }
+#endif
+    }
+
+private:
+#if __has_include(<nvtx3/nvToolsExt.h>)
+    bool enabled_ = false;
+#endif
+};
+
+}  // namespace
+
+/** Shared copies may outlive the worker stream. Last ownership is released only after its readers synchronize. */
+struct Backgeocoding::SharedPositionTile {
+    Rectangle grid;
+    double* planes = nullptr;
+    cudaEvent_t ready = nullptr;
+
+    SharedPositionTile(Rectangle bounds, cudaMemPool_t pool, cudaStream_t stream) : grid(bounds) {
+        CHECK_CUDA_ERR(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+        try {
+            CHECK_CUDA_ERR(cudaMallocFromPoolAsync(reinterpret_cast<void**>(&planes),
+                                                   4 * sizeof(double) * grid.width * grid.height, pool, stream));
+        } catch (...) {
+            cudaEventDestroy(ready);
+            throw;
+        }
+    }
+    ~SharedPositionTile() {
+        REPORT_WHEN_CUDA_ERR(cudaFreeAsync(planes, nullptr));
+        REPORT_WHEN_CUDA_ERR(cudaEventDestroy(ready));
+    }
+};
 
 Backgeocoding::~Backgeocoding() {
     if (d_master_orbit_vectors_.array != nullptr) {
@@ -92,11 +152,27 @@ void Backgeocoding::PrepareToComputeBody() {
                               slave_orbit_vectors_size, cudaMemcpyHostToDevice));
     d_slave_orbit_vectors_.size = slave_orbit_vectors_computation.size();
 
+    const auto enabled = [](const char* key) {
+        const char* option = std::getenv(key);
+        return option && std::string_view(option) == "1";
+    };
+    measure_solver_ = enabled("ALUS_COH_SOLVER_STATS");
+    if (enabled("ALUS_COH_ORBIT_CACHE")) {
+        auto prepare = [](auto& vectors, double dt, auto& cache) {
+            if (vectors.size < 2) return;
+            cache.Resize((vectors.size - 1) * snapengine::ORBIT_CACHE_NODES);
+            CHECK_CUDA_ERR(BuildOrbitCache(vectors.array, vectors.size, dt, cache.Get()));
+        };
+        prepare(d_master_orbit_vectors_, master_utils_->GetOrbitStateVectors()->GetDt(), reference_cache_);
+        prepare(d_slave_orbit_vectors_, slave_utils_->GetOrbitStateVectors()->GetDt(), secondary_cache_);
+        CHECK_CUDA_ERR(cudaStreamSynchronize(nullptr));
+    }
     slave_burst_offset_ = ComputeBurstOffset();
 }
 
 Rectangle Backgeocoding::PositionCompute(int m_burst_index, int s_burst_index, Rectangle master_area,
-                                         double* device_x_points, double* device_y_points) {
+                                         double* device_x_points, double* device_y_points, cudaStream_t stream,
+                                         cudaMemPool_t pool) {
     CoordMinMax coord_min_max;
 
     if (s_burst_index < 0 || s_burst_index >= slave_utils_->subswath_.at(0)->num_of_bursts_) {
@@ -104,10 +180,10 @@ Rectangle Backgeocoding::PositionCompute(int m_burst_index, int s_burst_index, R
     }
 
     AzimuthAndRangeBounds az_rg_bounds =
-        ComputeExtendedAmount(master_area.x, master_area.y, master_area.width, master_area.height);
+        ComputeExtendedAmount(master_area.x, master_area.y, master_area.width, master_area.height, stream, pool);
 
     bool result = ComputeSlavePixPos(m_burst_index, s_burst_index, master_area, az_rg_bounds, &coord_min_max,
-                                     device_x_points, device_y_points);
+                                      device_x_points, device_y_points, stream, pool);
     if (!result) {
         return {0, 0, 0, 0};
     }
@@ -134,7 +210,8 @@ Rectangle Backgeocoding::PositionCompute(int m_burst_index, int s_burst_index, R
 void Backgeocoding::CoreCompute(const CoreComputeParams& params) const {
     CHECK_CUDA_ERR(LaunchDerampDemod(params.slave_rectangle, params.device_slave_i, params.device_slave_q,
                                      params.device_demod_phase, params.device_demod_i, params.device_demod_q,
-                                     slave_utils_->subswath_.at(0)->device_subswath_info_, params.s_burst_index));
+                                     slave_utils_->subswath_.at(0)->device_subswath_info_, params.s_burst_index,
+                                     params.stream));
 
     BilinearParams bilinear_params;
 
@@ -153,21 +230,18 @@ void Backgeocoding::CoreCompute(const CoreComputeParams& params) const {
 
     CHECK_CUDA_ERR(LaunchBilinearInterpolation(params.device_x_points, params.device_y_points,
                                                params.device_demod_phase, params.device_demod_i, params.device_demod_q,
-                                               bilinear_params, params.device_i_results, params.device_q_results));
+                                               bilinear_params, params.device_i_results, params.device_q_results,
+                                               params.stream));
 }
 
 bool Backgeocoding::ComputeSlavePixPos(int m_burst_index, int s_burst_index, Rectangle master_area,
                                        AzimuthAndRangeBounds az_rg_bounds, CoordMinMax* coord_min_max,
-                                       double* device_x_points, double* device_y_points) {
+                                       double* device_x_points, double* device_y_points, cudaStream_t stream,
+                                       cudaMemPool_t pool) {
     bool result = true;
-    alus::delaunay::DelaunayTriangle2D* device_triangles{nullptr};
-
-    double* device_lat_array{nullptr};
-    double* device_lon_array{nullptr};
-    std::vector<double> test_out;
 
     CHECK_CUDA_ERR(
-        LaunchFillXAndY(device_x_points, device_y_points, master_area.width * master_area.height, INVALID_INDEX));
+        LaunchFillXAndY(device_x_points, device_y_points, master_area.width * master_area.height, INVALID_INDEX, stream));
 
     SlavePixPosData calc_data;
     calc_data.m_burst_index = m_burst_index;
@@ -244,7 +318,7 @@ bool Backgeocoding::ComputeSlavePixPos(int m_burst_index, int s_burst_index, Rec
     calc_data.dem_no_data_value = dem_properties_.front().no_data_value;
     calc_data.mask_out_area_without_elevation = mask_out_area_without_elevation_;
 
-    size_t valid_index_count = 0;
+    unsigned int has_valid_position = 0;
     const size_t az_rg_size = calc_data.num_lines * calc_data.num_pixels;
 
     calc_data.device_master_subswath = this->master_utils_->subswath_.at(0)->device_subswath_info_;
@@ -263,24 +337,101 @@ bool Backgeocoding::ComputeSlavePixPos(int m_burst_index, int s_burst_index, Rec
     calc_data.master_dt = master_orbit->GetDt();
     calc_data.slave_dt = slave_orbit->GetDt();
 
-    CHECK_CUDA_ERR(cudaMalloc(&calc_data.device_master_az, az_rg_size * sizeof(double)));
-    CHECK_CUDA_ERR(cudaMalloc(&calc_data.device_master_rg, az_rg_size * sizeof(double)));
-    CHECK_CUDA_ERR(cudaMalloc(&calc_data.device_slave_az, az_rg_size * sizeof(double)));
-    CHECK_CUDA_ERR(cudaMalloc(&calc_data.device_slave_rg, az_rg_size * sizeof(double)));
-    CHECK_CUDA_ERR(cudaMalloc(&calc_data.device_lats, az_rg_size * sizeof(double)));
-    CHECK_CUDA_ERR(cudaMalloc(&calc_data.device_lons, az_rg_size * sizeof(double)));
+    std::shared_ptr<SharedPositionTile> tile;
+    std::array<std::shared_ptr<SharedPositionTile>, 2> neighbors{};
+    const cuda::DrainStreamOnUnwind shared_lifetime_guard(stream);
+    std::array<std::optional<cuda::ScratchBuffer<double>>, 4> scratch;
+    std::array<double*, 4> planes{};
+    const Rectangle grid{calc_data.lon_min_idx, calc_data.lat_max_idx, calc_data.num_pixels, calc_data.num_lines};
+    if (shared_position_width_) {
+        if (mask_out_area_without_elevation_) throw std::invalid_argument("Position sharing requires --no_mask_cor");
+        tile = std::make_shared<SharedPositionTile>(grid, pool, stream);
+    }
+    for (size_t band = 0; band < planes.size(); ++band) {
+        if (tile) {
+            planes[band] = tile->planes + band * az_rg_size;
+        } else {
+            planes[band] = scratch[band].emplace(az_rg_size, stream, pool).Get();
+        }
+    }
+    const bool interpolate_elevation_coordinates =
+        mask_out_area_without_elevation_ || !skip_unused_elevation_coordinates_;
+    std::optional<cuda::ScratchBuffer<double>> latitudes, longitudes;
+    if (interpolate_elevation_coordinates) {
+        latitudes.emplace(az_rg_size, stream, pool);
+        longitudes.emplace(az_rg_size, stream, pool);
+    }
+    cuda::ScratchBuffer<unsigned int> valid_position(1, stream, pool);
+    calc_data.device_master_az = planes[0];
+    calc_data.device_master_rg = planes[1];
+    calc_data.device_slave_az = planes[2];
+    calc_data.device_slave_rg = planes[3];
+    calc_data.device_lats = latitudes ? latitudes->Get() : nullptr;
+    calc_data.device_lons = longitudes ? longitudes->Get() : nullptr;
+    calc_data.device_has_valid_position = valid_position.Get();
 
-    CHECK_CUDA_ERR(cudaMalloc(&calc_data.device_valid_index_counter, sizeof(size_t)));
-    CHECK_CUDA_ERR(
-        cudaMemcpy(calc_data.device_valid_index_counter, &valid_index_count, sizeof(size_t), cudaMemcpyHostToDevice));
+    const cuda::DrainStreamOnUnwind position_copy_guard(stream);
+    cuda::CopyOnStream(valid_position.Get(), &has_valid_position, sizeof(has_valid_position),
+                       cudaMemcpyHostToDevice, stream);
 
-    CHECK_CUDA_ERR(LaunchSlavePixPos(calc_data));
+    calc_data.reference_cache = reference_cache_.Get();
+    calc_data.secondary_cache = secondary_cache_.Get();
+    cuda::DeviceBuffer<unsigned long long> counters;
+    if (measure_solver_) {
+        counters.Resize(6);
+        CHECK_CUDA_ERR(cudaMemsetAsync(counters.Get(), 0, 6 * sizeof(unsigned long long), stream));
+        calc_data.solve_counters = counters.Get();
+    }
+    if (!tile) {
+        CHECK_CUDA_ERR(LaunchSlavePixPos(calc_data, stream, contiguous_position_columns_));
+    } else {
+        // Hold the registry only while submitting work: independent solves can run before the neighbor event.
+        std::lock_guard lock(position_mutex_);
+        PositionGridRegion region{};
+        const std::array<int, 2> boundaries{master_area.x, master_area.x + master_area.width};
+        for (size_t i = 0; i < boundaries.size(); ++i) {
+            const int boundary = boundaries[i];
+            if (boundary <= 0 || boundary >= GetSamplesPerBurst()) continue;
+            const auto it = position_boundaries_.find({m_burst_index, boundary});
+            if (it == position_boundaries_.end()) continue;
+            neighbors[i] = std::move(it->second);
+            position_boundaries_.erase(it);
+            const auto other = neighbors[i]->grid;
+            const int x = std::max(grid.x, other.x);
+            const int y = std::max(grid.y, other.y);
+            region.shared[i] = {x, y, std::max(0, std::min(grid.x + grid.width, other.x + other.width) - x),
+                                std::max(0, std::min(grid.y + grid.height, other.y + other.height) - y)};
+        }
+        CHECK_CUDA_ERR(LaunchUnsharedPositions(calc_data, region, stream));
+        for (size_t i = 0; i < neighbors.size(); ++i) {
+            const auto overlap = region.shared[i];
+            if (!overlap.width || !overlap.height) continue;
+            CHECK_CUDA_ERR(cudaStreamWaitEvent(stream, neighbors[i]->ready));
+            CHECK_CUDA_ERR(GatherSharedPositions(calc_data, neighbors[i]->grid, neighbors[i]->planes, overlap, stream));
+        }
+        CHECK_CUDA_ERR(cudaEventRecord(tile->ready, stream));
+        for (size_t i = 0; i < boundaries.size(); ++i) {
+            if (!neighbors[i] && boundaries[i] > 0 && boundaries[i] < GetSamplesPerBurst()) {
+                position_boundaries_.emplace(std::make_pair(m_burst_index, boundaries[i]), tile);
+            }
+        }
+    }
+    if (measure_solver_) {
+        unsigned long long data[6]{};
+        cuda::CopyOnStream(data, counters.Get(), sizeof(data), cudaMemcpyDeviceToHost, stream);
+        cuda::WaitForCopies(stream);
+        LOGI << "Solver samples: " << data[0] << " " << data[1] << " " << data[2] << " "
+             << data[3] << " " << data[4] << " " << data[5] << " grid " << m_burst_index << " "
+             << calc_data.lon_min_idx << " " << calc_data.lat_max_idx << " " << calc_data.num_pixels << " "
+             << calc_data.num_lines;
+    }
 
-    CHECK_CUDA_ERR(
-        cudaMemcpy(&valid_index_count, calc_data.device_valid_index_counter, sizeof(size_t), cudaMemcpyDeviceToHost));
+    cuda::CopyOnStream(&has_valid_position, valid_position.Get(), sizeof(has_valid_position),
+                       cudaMemcpyDeviceToHost, stream);
+    cuda::WaitForCopies(stream);
 
     // If we get any valid indexes then begin triangular interpolation, starting with triangulation.
-    if (valid_index_count) {
+    if (has_valid_position) {
         snapengine::triangularinterpolation::Window window;
         window.linelo = master_area.y;
         window.linehi = master_area.y + master_area.height - 1;
@@ -290,31 +441,61 @@ bool Backgeocoding::ComputeSlavePixPos(int m_burst_index, int s_burst_index, Rec
         window.pixels = static_cast<int>(window.pixhi - window.pixlo + 1);
 
         snapengine::triangularinterpolation::TriangleInterpolationParams params;
-        alus::snapengine::triangularinterpolation::Zdata zdata[Z_DATA_SIZE];
-        alus::snapengine::triangularinterpolation::Zdata* device_zdata;
+        alus::snapengine::triangularinterpolation::Zdata zdata[Z_DATA_SIZE]{};
 
-        double rg_az_ratio = master_utils_->range_spacing_ / master_utils_->azimuth_spacing_;
-        std::vector<double> master_az(az_rg_size);
-        std::vector<double> master_rg(az_rg_size);
-
-        CHECK_CUDA_ERR(cudaMemcpy(master_az.data(), calc_data.device_master_az, az_rg_size * sizeof(double),
-                                  cudaMemcpyDeviceToHost));
-        CHECK_CUDA_ERR(cudaMemcpy(master_rg.data(), calc_data.device_master_rg, az_rg_size * sizeof(double),
-                                  cudaMemcpyDeviceToHost));
-
+        const double rg_az_ratio = master_utils_->range_spacing_ / master_utils_->azimuth_spacing_;
         alus::delaunay::DelaunayTriangulator triangulator;
-        triangulator.TriangulateCPU2(master_az.data(), 1.0, master_rg.data(), rg_az_ratio, az_rg_size, INVALID_INDEX);
+        std::optional<cuda::ScratchBuffer<alus::delaunay::DelaunayTriangle2D>> triangles;
+        const cuda::DrainStreamOnUnwind triangle_copy_guard(stream);
+        size_t triangle_count;
+        if (use_constrained_mesh_) {
+            triangle_count = alus::delaunay::ConstrainedTriangleCapacity(calc_data.num_pixels, calc_data.num_lines);
+            if (triangle_count == 0) {
+                return false;
+            }
+            triangles.emplace(triangle_count, stream, pool);
+            CHECK_CUDA_ERR(alus::delaunay::LaunchConstrainedDelaunay(
+                planes[0], planes[1], rg_az_ratio, calc_data.num_pixels,
+                calc_data.num_lines, INVALID_INDEX, triangles->Get(), stream));
+        } else {
+            std::vector<double> reference_azimuth_host(az_rg_size);
+            std::vector<double> reference_range_host(az_rg_size);
+            const cuda::DrainStreamOnUnwind reference_copy_guard(stream);
 
-        CHECK_CUDA_ERR(
-            cudaMalloc(&device_triangles, triangulator.triangle_count_ * sizeof(alus::delaunay::DelaunayTriangle2D)));
-        CHECK_CUDA_ERR(cudaMemcpy(device_triangles, triangulator.host_triangles_.data(),
-                                  triangulator.triangle_count_ * sizeof(alus::delaunay::DelaunayTriangle2D),
-                                  cudaMemcpyHostToDevice));
+            cuda::CopyOnStream(reference_azimuth_host.data(), planes[0], az_rg_size * sizeof(double),
+                               cudaMemcpyDeviceToHost, stream);
+            cuda::CopyOnStream(reference_range_host.data(), planes[1], az_rg_size * sizeof(double),
+                               cudaMemcpyDeviceToHost, stream);
+            cuda::WaitForCopies(stream);
+            int usable_points = 0;
+            for (size_t i = 0; i < az_rg_size && usable_points < 3; ++i) {
+                usable_points += reference_azimuth_host[i] != INVALID_INDEX && reference_range_host[i] != INVALID_INDEX;
+            }
+            if (usable_points < 3) {
+                return false;
+            }
+            {
+                const TriangulationProfileRange range(profile_position_stages_);
+                triangulator.TriangulateCPU2(reference_azimuth_host.data(), 1.0, reference_range_host.data(),
+                                            rg_az_ratio, az_rg_size, INVALID_INDEX);
+            }
+            triangle_count = triangulator.triangle_count_;
+            if (triangle_count == 0) {
+                return false;
+            }
+            triangles.emplace(triangle_count, stream, pool);
+            cuda::CopyOnStream(triangles->Get(), triangulator.host_triangles_.data(),
+                               triangle_count * sizeof(alus::delaunay::DelaunayTriangle2D),
+                               cudaMemcpyHostToDevice, stream);
+        }
 
         int array_size = window.lines * window.pixels;
 
-        CHECK_CUDA_ERR(cudaMalloc(&device_lat_array, array_size * sizeof(double)));
-        CHECK_CUDA_ERR(cudaMalloc(&device_lon_array, array_size * sizeof(double)));
+        std::optional<cuda::ScratchBuffer<double>> output_latitudes, output_longitudes;
+        if (interpolate_elevation_coordinates) {
+            output_latitudes.emplace(array_size, stream, pool);
+            output_longitudes.emplace(array_size, stream, pool);
+        }
 
         zdata[0].input_arr = calc_data.device_slave_az;
         zdata[0].input_width = window.lines;
@@ -337,7 +518,7 @@ bool Backgeocoding::ComputeSlavePixPos(int m_burst_index, int s_burst_index, Rec
         zdata[2].input_arr = calc_data.device_lats;
         zdata[2].input_width = window.lines;
         zdata[2].input_height = window.pixels;
-        zdata[2].output_arr = device_lat_array;
+        zdata[2].output_arr = output_latitudes ? output_latitudes->Get() : nullptr;
         zdata[2].output_width = window.lines;
         zdata[2].output_height = window.pixels;
         zdata[2].min_int = std::numeric_limits<int>::max();
@@ -346,33 +527,32 @@ bool Backgeocoding::ComputeSlavePixPos(int m_burst_index, int s_burst_index, Rec
         zdata[3].input_arr = calc_data.device_lons;
         zdata[3].input_width = window.lines;
         zdata[3].input_height = window.pixels;
-        zdata[3].output_arr = device_lon_array;
+        zdata[3].output_arr = output_longitudes ? output_longitudes->Get() : nullptr;
         zdata[3].output_width = window.lines;
         zdata[3].output_height = window.pixels;
         zdata[3].min_int = std::numeric_limits<int>::max();
         zdata[3].max_int = std::numeric_limits<int>::lowest();
 
-        params.triangle_count = triangulator.triangle_count_;
-        params.z_data_count = Z_DATA_SIZE;
+        params.triangle_count = triangle_count;
+        params.z_data_count = interpolate_elevation_coordinates ? Z_DATA_SIZE : 2;
         params.xy_ratio = rg_az_ratio;
         params.invalid_index = INVALID_INDEX;
         params.x_scale = 1;
         params.y_scale = 1;
         params.offset = 0;
         params.window = window;
+        params.deterministic_ownership = deterministic_triangle_ownership_;
 
-        CHECK_CUDA_ERR(
-            cudaMalloc(&device_zdata, Z_DATA_SIZE * sizeof(alus::snapengine::triangularinterpolation::Zdata)));
-        CHECK_CUDA_ERR(cudaMemcpy(device_zdata, zdata,
-                                  Z_DATA_SIZE * sizeof(alus::snapengine::triangularinterpolation::Zdata),
-                                  cudaMemcpyHostToDevice));
+        const size_t zdata_bytes = params.z_data_count * sizeof(zdata[0]);
+        cuda::ScratchBuffer<alus::snapengine::triangularinterpolation::Zdata> device_zdata(params.z_data_count, stream,
+                                                                                          pool);
+        cuda::CopyOnStream(device_zdata.Get(), zdata, zdata_bytes, cudaMemcpyHostToDevice, stream);
 
-        CHECK_CUDA_ERR(
-            snapengine::triangularinterpolation::LaunchInterpolation(device_triangles, device_zdata, params));
+        CHECK_CUDA_ERR(snapengine::triangularinterpolation::LaunchInterpolation(
+            triangles->Get(), device_zdata.Get(), params, keep_triangle_count_on_device_, stream, pool));
 
-        CHECK_CUDA_ERR(cudaMemcpy(zdata, device_zdata,
-                                  Z_DATA_SIZE * sizeof(alus::snapengine::triangularinterpolation::Zdata),
-                                  cudaMemcpyDeviceToHost));
+        cuda::CopyOnStream(zdata, device_zdata.Get(), zdata_bytes, cudaMemcpyDeviceToHost, stream);
+        cuda::WaitForCopies(stream);
 
         coord_min_max->x_min = zdata[1].min_int;
         coord_min_max->x_max = zdata[1].max_int;
@@ -382,45 +562,51 @@ bool Backgeocoding::ComputeSlavePixPos(int m_burst_index, int s_burst_index, Rec
         ElevationMaskData mask_data;
         mask_data.device_x_points = device_x_points;
         mask_data.device_y_points = device_y_points;
-        mask_data.device_lat_array = device_lat_array;
-        mask_data.device_lon_array = device_lon_array;
+        mask_data.device_lat_array = zdata[2].output_arr;
+        mask_data.device_lon_array = zdata[3].output_arr;
         mask_data.mask_out_area_without_elevation = mask_out_area_without_elevation_;
         mask_data.size = array_size;
         mask_data.tiles = dem_tiles_;
         mask_data.dem_property = device_dem_properties_;
         mask_data.dem_type = dem_type_;
 
-        int not_invalid_counter = 0;
+        unsigned int has_valid_pixel = 0;
 
-        CHECK_CUDA_ERR(cudaMalloc(&mask_data.not_null_counter, sizeof(int)));
-        CHECK_CUDA_ERR(
-            cudaMemcpy(mask_data.not_null_counter, &not_invalid_counter, sizeof(int), cudaMemcpyHostToDevice));
+        cuda::ScratchBuffer<unsigned int> mask_flag(1, stream, pool);
+        mask_data.device_has_valid_pixel = mask_flag.Get();
+        const cuda::DrainStreamOnUnwind mask_copy_guard(stream);
+        cuda::CopyOnStream(mask_flag.Get(), &has_valid_pixel, sizeof(has_valid_pixel),
+                           cudaMemcpyHostToDevice, stream);
 
-        CHECK_CUDA_ERR(LaunchElevationMask(mask_data));
+        CHECK_CUDA_ERR(LaunchElevationMask(mask_data, stream));
 
-        cudaMemcpy(&not_invalid_counter, mask_data.not_null_counter, sizeof(int), cudaMemcpyDeviceToHost);
-        cudaFree(mask_data.not_null_counter);
+        cuda::CopyOnStream(&has_valid_pixel, mask_flag.Get(), sizeof(has_valid_pixel),
+                           cudaMemcpyDeviceToHost, stream);
+        cuda::WaitForCopies(stream);
+        mask_flag.Release();
 
-        if (!not_invalid_counter) {
+        if (!has_valid_pixel) {
             result = false;
         }
 
-        CHECK_CUDA_ERR(cudaFree(device_zdata));
-        CHECK_CUDA_ERR(cudaFree(device_triangles));
-
-        CHECK_CUDA_ERR(cudaFree(device_lat_array));
-        CHECK_CUDA_ERR(cudaFree(device_lon_array));
+        device_zdata.Release();
+        triangles->Release();
+        if (interpolate_elevation_coordinates) {
+            output_latitudes->Release();
+            output_longitudes->Release();
+        }
     } else {
         result = false;
     }
 
-    CHECK_CUDA_ERR(cudaFree(calc_data.device_master_az));
-    CHECK_CUDA_ERR(cudaFree(calc_data.device_master_rg));
-    CHECK_CUDA_ERR(cudaFree(calc_data.device_slave_az));
-    CHECK_CUDA_ERR(cudaFree(calc_data.device_slave_rg));
-    CHECK_CUDA_ERR(cudaFree(calc_data.device_lats));
-    CHECK_CUDA_ERR(cudaFree(calc_data.device_lons));
-    CHECK_CUDA_ERR(cudaFree(calc_data.device_valid_index_counter));
+    for (auto& buffer : scratch) {
+        if (buffer) buffer->Release();
+    }
+    if (interpolate_elevation_coordinates) {
+        latitudes->Release();
+        longitudes->Release();
+    }
+    valid_position.Release();
 
     return result;
 }
@@ -473,14 +659,15 @@ std::vector<double> Backgeocoding::ComputeImageGeoBoundary(s1tbx::SubSwathInfo* 
     return results;
 }
 
-AzimuthAndRangeBounds Backgeocoding::ComputeExtendedAmount(int x_0, int y_0, int w, int h) {
+AzimuthAndRangeBounds Backgeocoding::ComputeExtendedAmount(int x_0, int y_0, int w, int h, cudaStream_t stream,
+                                                          cudaMemPool_t pool) {
     AzimuthAndRangeBounds extended_amount{};
 
     CHECK_CUDA_ERR(LaunchComputeExtendedAmount(
         {x_0, y_0, w, h}, extended_amount, d_master_orbit_vectors_.array, d_master_orbit_vectors_.size,
         master_utils_->GetOrbitStateVectors()->GetDt(), *master_utils_->subswath_.at(0),
         master_utils_->device_sentinel_1_utils_, master_utils_->subswath_.at(0)->device_subswath_info_, dem_tiles_,
-        egm96_device_array_, device_dem_properties_, dem_type_));
+        egm96_device_array_, device_dem_properties_, dem_type_, stream, pool));
     return extended_amount;
 }
 

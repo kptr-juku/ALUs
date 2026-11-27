@@ -128,7 +128,7 @@ void Coregistration::Initialize(const Coregistration::Parameters& params) {
 
 void Coregistration::Initialize(std::shared_ptr<topsarsplit::TopsarSplit> split_reference,
                                 std::shared_ptr<topsarsplit::TopsarSplit> split_secondary,
-                                std::shared_ptr<const s1sar::etad::PreparedPair> etad_pair) {
+                                std::shared_ptr<const s1sar::etad::PreparedPair> etad_pair, bool external_sink) {
     split_reference_ = std::move(split_reference);
     split_secondary_ = std::move(split_secondary);
     std::shared_ptr<C16Dataset<int16_t>> reference_reader = split_reference_->GetPixelReader();
@@ -143,8 +143,9 @@ void Coregistration::Initialize(std::shared_ptr<topsarsplit::TopsarSplit> split_
     out_ds_params.transform = reference_temp->GetTransform();
     out_ds_params.projectionRef = reference_temp->GetGdalDataset()->GetProjectionRef();
 
-    target_dataset_ = std::make_shared<alus::TargetDataset<float>>(out_ds_params);
-
+    if (!external_sink) {
+        target_dataset_ = std::make_shared<alus::TargetDataset<float>>(out_ds_params);
+    }
     backgeocoding_ = std::make_unique<backgeocoding::BackgeocodingController>(
         reference_reader, split_secondary_->GetPixelReader(), target_dataset_, split_reference_->GetTargetProduct(),
         split_secondary_->GetTargetProduct(), std::move(etad_pair));

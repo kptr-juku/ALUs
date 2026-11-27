@@ -16,6 +16,8 @@
 
 namespace alus {  // NOLINT
 namespace snapengine {
+inline constexpr int ORBIT_CACHE_LEVELS = 8;
+inline constexpr int ORBIT_CACHE_NODES = (1 << ORBIT_CACHE_LEVELS) - 1;
 struct OrbitStateVectorComputation {
     double timeMjd_;
     double xPos_;

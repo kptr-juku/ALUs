@@ -21,12 +21,16 @@
 #include "orbit_state_vector_computation.h"
 #include "pointer_holders.h"
 #include "position_data.h"
+#include "shapes.h"
 #include "s1tbx-commons/sentinel1_utils_computation.h"
 #include "s1tbx-commons/subswath_info_computation.h"
 
 namespace alus::backgeocoding {
 
 struct SlavePixPosData {
+    const snapengine::OrbitStateVectorComputation* reference_cache = nullptr;
+    const snapengine::OrbitStateVectorComputation* secondary_cache = nullptr;
+    unsigned long long* solve_counters = nullptr;
     int num_lines;
     int num_pixels;
 
@@ -50,7 +54,7 @@ struct SlavePixPosData {
     double dem_no_data_value;
     bool mask_out_area_without_elevation;
 
-    size_t* device_valid_index_counter;
+    unsigned int* device_has_valid_position;
     double *device_master_az, *device_master_rg;
     double *device_slave_az, *device_slave_rg;
     double *device_lats, *device_lons;
@@ -67,9 +71,21 @@ struct SlavePixPosData {
 
     double master_dt, slave_dt;
 };
+/** Rectangles use absolute integer DEM column/row coordinates; dimensions are sample counts. */
+struct PositionGridRegion {
+    Rectangle shared[2]{};
+};
+cudaError_t LaunchUnsharedPositions(SlavePixPosData data, PositionGridRegion region, cudaStream_t stream);
+cudaError_t GatherSharedPositions(SlavePixPosData data, Rectangle source, const double* planes,
+                                  Rectangle overlap, cudaStream_t stream);
+cudaError_t BuildOrbitCache(snapengine::OrbitStateVectorComputation* orbit, int count, double dt,
+                            snapengine::OrbitStateVectorComputation* output);
 
-cudaError_t LaunchSlavePixPos(SlavePixPosData calc_data);
+cudaError_t LaunchSlavePixPos(SlavePixPosData calc_data, cudaStream_t stream = nullptr,
+                             bool contiguous_columns = false);
+/** Report launch-resource limits, not measured utilization. */
+void LogPositioningLaunchLimits(int device, bool contiguous_columns);
 cudaError_t LaunchFillXAndY(double* device_x_points, double* device_y_points, size_t points_size,
-                            double placeholder_value);
+                            double placeholder_value, cudaStream_t stream = nullptr);
 
 }  // namespace alus::backgeocoding

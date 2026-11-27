@@ -27,37 +27,39 @@ namespace backgeocoding {
 __global__ void ElevationMask(ElevationMaskData data) {
     const size_t idx = threadIdx.x + (blockDim.x * blockIdx.x);
 
+    bool valid = false;
     if (idx < data.size) {
         if (data.device_x_points[idx] == INVALID_INDEX || data.device_y_points[idx] == INVALID_INDEX) {
             data.device_x_points[idx] = INVALID_INDEX;
             data.device_y_points[idx] = INVALID_INDEX;
-            return;
-        }
-
-        const double lat = data.device_lat_array[idx];
-        const double lon = data.device_lon_array[idx];
-        double elevation{data.dem_property->no_data_value};
-        if (data.dem_type == dem::Type::COPDEM_COG30m) {
-            elevation = dem::CopDemCog30mGetElevation(lat, lon, &data.tiles, data.dem_property);
-        } else if (data.dem_type == dem::Type::SRTM3) {
-            elevation = snapengine::dem::GetElevation(lat, lon, &data.tiles, data.dem_property);
-        }
-
-        // TODO: this may need to change if we decide not to use mask.
-        if (data.mask_out_area_without_elevation && elevation == data.dem_property->no_data_value) {
-            data.device_x_points[idx] = INVALID_INDEX;
-            data.device_y_points[idx] = INVALID_INDEX;
+        } else if (!data.mask_out_area_without_elevation && data.device_lat_array == nullptr) {
+            valid = true;
         } else {
-            (*data.not_null_counter)++;  // race condition is not important here.
+            const double lat = data.device_lat_array[idx];
+            const double lon = data.device_lon_array[idx];
+            double elevation{data.dem_property->no_data_value};
+            if (data.dem_type == dem::Type::COPDEM_COG30m) {
+                elevation = dem::CopDemCog30mGetElevation(lat, lon, &data.tiles, data.dem_property);
+            } else if (data.dem_type == dem::Type::SRTM3) {
+                elevation = snapengine::dem::GetElevation(lat, lon, &data.tiles, data.dem_property);
+            }
+            valid = !data.mask_out_area_without_elevation || elevation != data.dem_property->no_data_value;
+            if (!valid) {
+                data.device_x_points[idx] = INVALID_INDEX;
+                data.device_y_points[idx] = INVALID_INDEX;
+            }
         }
+    }
+    if (__syncthreads_or(valid) && threadIdx.x == 0) {
+        atomicExch(data.device_has_valid_pixel, 1U);
     }
 }
 
-cudaError_t LaunchElevationMask(ElevationMaskData data) {
+cudaError_t LaunchElevationMask(ElevationMaskData data, cudaStream_t stream) {
     dim3 block_size(416);
     dim3 grid_size(cuda::GetGridDim(block_size.x, data.size));
 
-    ElevationMask<<<grid_size, block_size>>>(data);
+    ElevationMask<<<grid_size, block_size, 0, stream>>>(data);
     return cudaGetLastError();
 }
 

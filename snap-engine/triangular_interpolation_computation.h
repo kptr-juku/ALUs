@@ -88,6 +88,7 @@ struct TriangleInterpolationParams {
     double offset;
     double invalid_index;
     Window window;
+    bool deterministic_ownership = false;
 };
 
 struct InterpolationParams {
@@ -111,8 +112,10 @@ struct TriangleDto {
     double vy[3];  // NOLINT
 };
 
+/** Interpolate accepted triangles; optionally keep their count on the device. */
 cudaError_t LaunchInterpolation(delaunay::DelaunayTriangle2D* triangles, Zdata* zdata,
-                                TriangleInterpolationParams params);
+                                TriangleInterpolationParams params, bool keep_count_on_device = false,
+                                cudaStream_t stream = nullptr, cudaMemPool_t pool = nullptr);
 
 }  // namespace triangularinterpolation
 }  // namespace snapengine

@@ -17,7 +17,10 @@
 #include <cuda_runtime_api.h>
 
 #include <cmath>
+#include <cstdlib>
+#include <iomanip>
 #include <memory>
+#include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -40,6 +43,25 @@
 #define TC_DEBUG_SRGR 0
 
 namespace {
+/** Read an optional output pixel for a diagnostic trace, in zero-based column,row order. */
+std::pair<int, int> ReadTracePixel() {
+    const auto* value = std::getenv("ALUS_TC_TRACE_PIXEL");
+    if (value == nullptr) {
+        return {-1, -1};
+    }
+    std::istringstream input(value);
+    int column, row;
+    char separator;
+    if (!(input >> column >> separator >> row) || separator != ',' || column < 0 || row < 0) {
+        throw std::invalid_argument("ALUS_TC_TRACE_PIXEL must be a zero-based column,row");
+    }
+    input >> std::ws;
+    if (!input.eof()) {
+        throw std::invalid_argument("Unexpected trailing text in ALUS_TC_TRACE_PIXEL");
+    }
+    return {column, row};
+}
+
 void InitThreadContext(alus::terraincorrection::PerThreadData* ctx, size_t max_tile_size, bool use_pinned_memory) {
     ctx->use_pinned_memory = use_pinned_memory;
     // tradeoff between source target size ratio, too large and we spend too much time allocating pinned memory
@@ -91,6 +113,11 @@ struct TerrainCorrection::SharedThreadData {
     size_t max_tile_size = 0;
     bool use_pinned_memory = false;
     bool db_values = false;
+    std::pair<int, int> trace_pixel{-1, -1};
+    double trace_first_line_days = 0;
+    double trace_line_interval_days = 0;
+    double trace_first_slant_range_m = 0;
+    double trace_range_spacing_m = 0;
 };
 
 void FillGetPositionMetadata(GetPositionMetadata& get_position_metadata, const ComputationMetadata& comp_metadata,
@@ -288,6 +315,14 @@ void TerrainCorrection::ExecuteTerrainCorrection(std::string_view output_file_na
     shared_data.diff_lat = diff_lat;
     shared_data.use_pinned_memory = use_pinned_memory;
     shared_data.max_tile_size = tile_height * tile_width;
+    shared_data.trace_pixel = ReadTracePixel();
+    if (shared_data.trace_pixel.first >= target_x_size || shared_data.trace_pixel.second >= target_y_size) {
+        throw std::invalid_argument("ALUS_TC_TRACE_PIXEL is outside the terrain-corrected raster");
+    }
+    shared_data.trace_first_line_days = metadata_.first_line_time->GetMjd();
+    shared_data.trace_line_interval_days = line_time_interval_in_days;
+    shared_data.trace_first_slant_range_m = metadata_.slant_range_to_first_pixel;
+    shared_data.trace_range_spacing_m = metadata_.range_spacing;
     shared_data.tile_queue.InsertData(std::move(tiles));
     shared_data.db_values = output_db_values;
 
@@ -488,7 +523,14 @@ snapengine::old::Product TerrainCorrection::CreateTargetProduct(
     return target_product;
 }
 
-TerrainCorrection::~TerrainCorrection() { FreeCudaArrays(); }
+TerrainCorrection::~TerrainCorrection() {
+    FreeCudaArrays();
+    if (std::getenv("ALUS_COH_TAIL_DIAGNOSTIC")) {
+        LOGI << "Tail: TC arrays freed; release output handle";
+        output_.second.reset();
+        LOGI << "Tail: TC output handle released";
+    }
+}
 void TerrainCorrection::FreeCudaArrays() {
     for (auto&& a : cuda_arrays_to_clean_) {
         cudaFree(a);
@@ -547,7 +589,7 @@ void TerrainCorrection::CalculateTile(TcTileCoordinates tile_coordinates, Shared
 
         std::unique_ptr<float[]> source_buffer;
         float* h_source_buffer = ctx->h_source_tile.Get();
-        if (source_rect_sz > ctx->source_buffer_size) {
+        if (!shared->terrain_correction->source_reader_ && source_rect_sz > ctx->source_buffer_size) {
             // source rectangle is too big, use backup paged memory
             source_buffer = std::unique_ptr<float[]>(new float[source_rect_sz]);
             h_source_buffer = source_buffer.get();
@@ -571,15 +613,17 @@ void TerrainCorrection::CalculateTile(TcTileCoordinates tile_coordinates, Shared
 
         cuda::CopyAsyncH2D(resampling_raster.source_tile_i, ctx->h_resampling_tile.Get(), ctx->stream);
 
-        {
+        if (const auto& reader = shared->terrain_correction->source_reader_) {
+            reader(source_rectangle, ctx->d_source_buffer.Get(), ctx->stream);
+        } else {
             std::unique_lock lock(shared->gdal_read_mutex);
             CHECK_GDAL_ERROR(shared->input_dataset->GetRasterBand(gdal::constants::GDAL_DEFAULT_RASTER_BAND)
                                  ->RasterIO(GF_Read, source_rectangle.x, source_rectangle.y, source_rectangle.width,
                                             source_rectangle.height, h_source_buffer, source_rectangle.width,
-                                            source_rectangle.height, GDALDataType::GDT_Float32, 0, 0));
+                                             source_rectangle.height, GDALDataType::GDT_Float32, 0, 0));
+            lock.unlock();
+            cuda::CopyArrayAsyncH2D(ctx->d_source_buffer.Get(), h_source_buffer, source_rect_sz, ctx->stream);
         }
-
-        cuda::CopyArrayAsyncH2D(ctx->d_source_buffer.Get(), h_source_buffer, source_rect_sz, ctx->stream);
 
         cuda::KernelArray<float> target_array = {};
         target_array.array = ctx->device_memory_arena.AllocArray<float>(target_sz);
@@ -595,6 +639,42 @@ void TerrainCorrection::CalculateTile(TcTileCoordinates tile_coordinates, Shared
         tc_args.resampling_raster = resampling_raster;
         tc_args.d_target = target_array;
         CHECK_CUDA_ERR(LaunchTerrainCorrectionKernel(tile_coordinates, tc_args, ctx->h_target_tile.Get(), ctx->stream));
+
+        const auto [trace_column, trace_row] = shared->trace_pixel;
+        const int local_x = trace_column - static_cast<int>(tile_coordinates.target_x_0);
+        const int local_y = trace_row - static_cast<int>(tile_coordinates.target_y_0);
+        if (local_x >= 0 && local_y >= 0 && static_cast<size_t>(local_x) < tile_coordinates.target_width &&
+            static_cast<size_t>(local_y) < tile_coordinates.target_height) {
+            const size_t index = static_cast<size_t>(local_y) * tile_coordinates.target_width + local_x;
+            double azimuth, range;
+            CHECK_CUDA_ERR(cudaMemcpy(&azimuth, src_args.d_azimuth_index + index, sizeof(azimuth),
+                                      cudaMemcpyDeviceToHost));
+            if (std::isfinite(azimuth)) {
+                CHECK_CUDA_ERR(cudaMemcpy(&range, src_args.d_range_index + index, sizeof(range),
+                                          cudaMemcpyDeviceToHost));
+                std::ostringstream trace;
+                trace << std::setprecision(17) << "TC pixel trace: column=" << trace_column << " row=" << trace_row
+                      << " range=" << range << " azimuth=" << azimuth
+                      << " slant_m=" << shared->trace_first_slant_range_m + range * shared->trace_range_spacing_m
+                      << " azimuth_days=" << shared->trace_first_line_days + azimuth * shared->trace_line_interval_days
+                      << " target=" << ctx->h_target_tile.Get()[index];
+                const int center_x = static_cast<int>(std::floor(range));
+                const int center_y = static_cast<int>(std::floor(azimuth));
+                for (int y = center_y - 1; y <= center_y + 2; ++y) {
+                    for (int x = center_x - 1; x <= center_x + 2; ++x) {
+                        const int i = x - source_rectangle.x;
+                        const int j = y - source_rectangle.y;
+                        if (i >= 0 && i < source_rectangle.width && j >= 0 && j < source_rectangle.height) {
+                            trace << " source[" << x << ',' << y << "]="
+                                  << h_source_buffer[j * source_rectangle.width + i];
+                        }
+                    }
+                }
+                LOGI << trace.str();
+            } else {
+                LOGI << "TC pixel trace: column=" << trace_column << " row=" << trace_row << " invalid source";
+            }
+        }
 
         {
             std::unique_lock lock(shared->gdal_write_mutex);

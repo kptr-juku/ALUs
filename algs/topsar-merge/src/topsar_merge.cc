@@ -418,6 +418,81 @@ void TopsarMergeOperator::ComputeTileStack(
     }
 }
 
+std::vector<TopsarMergeOperator::CoherenceCopy> TopsarMergeOperator::PlanCoherenceCopies(
+    const std::vector<std::pair<std::vector<int>, std::vector<int>>>& axes) const {
+    std::vector<CoherenceCopy> copies;
+    for (const auto& r : target_rectangles_) {
+        int first = -1, last = -1;
+        FindFirstAndLastSubSwathIndices(first, last, r, parameters_, sub_swath_merge_info_);
+        if (first < 0) continue;
+        // Across a row, swath ownership depends on y only through the valid-swath mask.
+        // Recompute the horizontal spans only when that mask changes inside this merge tile.
+        struct Span { int iw, x, sx, n; };
+        int previous_mask = -1;
+        std::vector<Span> spans;
+        std::vector<size_t> active;
+        std::array<int, 3> ymin{}, ymax{}, xmin{}, xmax{};
+        for (int s = first; s <= last; ++s) {
+            const auto& info = sub_swath_merge_info_.at(s);
+            ymin.at(s) = ComputeYMin(info, parameters_); ymax.at(s) = ComputeYMax(info, parameters_);
+            xmin.at(s) = ComputeXMin(info, parameters_); xmax.at(s) = ComputeXMax(info, parameters_);
+        }
+        for (int y = r.y; y < r.y + r.height; ++y) {
+            const double t = parameters_.target_first_line_time + y * parameters_.target_line_time_interval;
+            int mask = 0;
+            std::array<int, 3> sy{};
+            sy.fill(-1);
+            for (int s = first; s <= last; ++s) {
+                const auto& info = sub_swath_merge_info_.at(s);
+                if (first == last ? (y >= ymin[s] && y <= ymax[s]) :
+                        (t >= info.first_valid_line_time && t <= info.last_valid_line_time)) {
+                    mask |= 1 << s;
+                    sy[s] = axes.at(s).second.at(GetLineIndexInSourceProduct(y, info, parameters_));
+                }
+            }
+            if (mask != previous_mask) {
+                previous_mask = mask;
+                spans.clear();
+                for (int x = r.x; mask && x < r.x + r.width; ++x) {
+                    int s = first;
+                    if (first == last) {
+                        if (x < xmin[s] || x > xmax[s]) continue;
+                    } else {
+                        s = GetSubSwathIndex(x, y, first, last, parameters_, sub_swath_merge_info_);
+                        if (s < 0) continue;
+                    }
+                    const auto& info = sub_swath_merge_info_.at(s);
+                    const int x0 = std::max(r.x, xmin[s]);
+                    const int deb_x = first == last ? x - x0 + static_cast<int>(std::round(
+                        ((parameters_.target_slant_range_time_to_first_pixel + x0 * parameters_.target_delta_slant_range_time)
+                        - info.slr_time_to_first_pixel) / parameters_.target_delta_slant_range_time)) :
+                        GetSampleIndexInSourceProduct(x, info.number_of_samples, info.slr_time_to_first_pixel, parameters_);
+                    const int sx = axes.at(s).first.at(deb_x);
+                    if (sx < 0) continue;
+                    if (!spans.empty() && spans.back().iw == s && spans.back().x + spans.back().n == x &&
+                        spans.back().sx + spans.back().n == sx) ++spans.back().n;
+                    else spans.push_back({s, x, sx, 1});
+                }
+                active.assign(spans.size(), SIZE_MAX);
+            }
+            for (size_t i = 0; i < spans.size(); ++i) {
+                const auto& a = spans[i];
+                if (sy[a.iw] < 0) continue;
+                if (active[i] != SIZE_MAX) {
+                    auto& prev = copies[active[i]];
+                    if (prev.target_y + prev.source.height == y && prev.source.y + prev.source.height == sy[a.iw]) {
+                        ++prev.source.height;
+                        continue;
+                    }
+                }
+                active[i] = copies.size();
+                copies.push_back({a.iw, {a.sx, sy[a.iw], a.n, 1}, a.x, y});
+            }
+        }
+    }
+    return copies;
+}
+
 void TopsarMergeOperator::Compute() {
     std::unordered_map<std::shared_ptr<snapengine::Band>, std::shared_ptr<snapengine::ITile>> target_tiles;
     for (const auto& rectangle : target_rectangles_) {

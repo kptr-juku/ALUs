@@ -41,10 +41,12 @@ __device__ __host__ inline double GetSlantRangeTime(int x, s1tbx::DeviceSubswath
 inline __device__ bool GetPosition(s1tbx::DeviceSubswathInfo* subswath_info,
                                    s1tbx::DeviceSentinel1Utils* sentinel1_utils, int burst_index,
                                    s1tbx::PositionData* position_data, snapengine::OrbitStateVectorComputation* orbit,
-                                   const int num_orbit_vec, const double dt, int idx, int idy) {
+                                   const int num_orbit_vec, const double dt, int idx, int idy,
+                                   const snapengine::OrbitStateVectorComputation* cache = nullptr,
+                                   int* iterations = nullptr) {
     const double zero_doppler_time_in_days =
         s1tbx::sargeocoding::GetZeroDopplerTime(sentinel1_utils->line_time_interval, sentinel1_utils->wavelength,
-                                                position_data->earth_point, orbit, num_orbit_vec, dt);
+                                                position_data->earth_point, orbit, num_orbit_vec, dt, cache, iterations);
 
     if (zero_doppler_time_in_days == s1tbx::sargeocoding::NON_VALID_ZERO_DOPPLER_TIME) {
         return false;

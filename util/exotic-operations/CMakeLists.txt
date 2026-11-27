@@ -1,5 +1,6 @@
 list(APPEND EXOTIC_OPERATIONS_SOURCES
         ${CMAKE_CURRENT_LIST_DIR}/src/comparators.cc
+        ${CMAKE_CURRENT_LIST_DIR}/src/constrained_delaunay.cu
         ${CMAKE_CURRENT_LIST_DIR}/src/delaunay_triangulator.cc
         ${CMAKE_CURRENT_LIST_DIR}/src/delaunay_triangulator.cu
         ${CMAKE_CURRENT_LIST_DIR}/../../external/delaunay/src/delaunay_triangulator_cpu.cc

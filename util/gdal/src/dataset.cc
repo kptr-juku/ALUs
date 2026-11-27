@@ -172,6 +172,7 @@ void Dataset<BufferType>::ReadRectangle(Rectangle rectangle, int band_nr, Buffer
 template <typename BufferType>
 void Dataset<BufferType>::ReadRectangle(Rectangle rectangle, int band_nr, BufferType* data_buffer, bool is_from_cache,
                                         int offset_x, int offset_y) {
+    std::unique_lock lock(read_lock_);
     auto const band_count = this->dataset_->GetRasterCount();
     if (band_count == 0) {
         throw DatasetError("Does not support rasters with no bands.");
@@ -198,7 +199,6 @@ void Dataset<BufferType>::ReadRectangle(Rectangle rectangle, int band_nr, Buffer
         throw DatasetError("Rectangle out of reading area bounds");
     }
 
-    std::unique_lock lock(read_lock_);
     if (cacher_exception_ != nullptr) {
         LOGE << "Rethrowing cacher exception" << std::endl;
         std::rethrow_exception(cacher_exception_);
@@ -247,7 +247,11 @@ void Dataset<BufferType>::CacheImage() {
     int actual_y;
 
     try {
-        const int band_count = this->dataset_->GetRasterCount();
+        int band_count;
+        {
+            std::unique_lock lock(read_lock_);
+            band_count = this->dataset_->GetRasterCount();
+        }
         std::vector<BufferType> temp_pile(default_y);
         const int last_y = reading_area_.y + reading_area_.height;
 
@@ -272,6 +276,7 @@ void Dataset<BufferType>::CacheImage() {
         const double percent = (100.0 * cached_blocks) / (band_count * total_blocks);
         LOGD << "Dataset pre-cached " << percent << "% of file " << file_path_;
     } catch (const std::exception&) {
+        std::unique_lock lock(read_lock_);
         cacher_exception_ = std::current_exception();
     }
 }

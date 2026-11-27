@@ -236,6 +236,8 @@ private:
         : source_product_(std::move(source_product)){};
 
 public:
+    /** Separable single-IW maps from debursted column/row to original samples; -1 denotes background. */
+    std::pair<std::vector<int>, std::vector<int>> CoherenceSourceAxes() const;
     TOPSARDeburstOp(const TOPSARDeburstOp&) = delete;
     TOPSARDeburstOp& operator=(const TOPSARDeburstOp&) = delete;
     /**

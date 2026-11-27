@@ -13,6 +13,8 @@
  */
 #pragma once
 
+#include <functional>
+
 #include "coherence_calc_cuda.h"
 #include "gdal_tile_reader.h"
 #include "i_data_tile_writer.h"
@@ -26,6 +28,7 @@ private:
     IDataTileWriter* tile_writer_;
     ITileProvider* tile_provider_;
     CohCuda* algo_;
+    std::function<void(const Tile&, const float*, float*, cudaStream_t)> output_sink_;
 
     struct ThreadParams;
     static void ThreadRun(CUDAAlgorithmRunner* algo, ThreadParams* params);
@@ -35,6 +38,9 @@ public:
     CUDAAlgorithmRunner(GdalTileReader* tile_reader, IDataTileWriter* tile_writer, ITileProvider* tile_provider,
                         CohCuda* algorithm);
     void Run();
+    void SetOutputSink(std::function<void(const Tile&, const float*, float*, cudaStream_t)> sink) {
+        output_sink_ = std::move(sink);
+    }
 };
 }  // namespace coherence-cuda
 }  // namespace alus

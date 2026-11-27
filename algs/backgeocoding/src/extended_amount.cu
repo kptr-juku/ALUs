@@ -14,6 +14,7 @@
 #include "extended_amount_computation.h"
 
 #include "cuda_copies.h"
+#include "cuda_scratch_buffer.h"
 #include "cuda_ptr.h"
 #include "dem_type.h"
 #include "general_constants.h"
@@ -144,7 +145,8 @@ cudaError_t LaunchComputeExtendedAmount(Rectangle bounds, AzimuthAndRangeBounds&
                                         double vectors_dt, const s1tbx::SubSwathInfo& subswath_info,
                                         s1tbx::DeviceSentinel1Utils* d_sentinel_1_utils,
                                         s1tbx::DeviceSubswathInfo* d_subswath_info, const PointerArray& tiles,
-                                        const float* egm, const dem::Property* dem_property, dem::Type dem_type) {
+                                         const float* egm, const dem::Property* dem_property, dem::Type dem_type,
+                                         cudaStream_t stream, cudaMemPool_t pool) {
     ExtendedAmountKernelArgs args{};
 
     const int idx_max = std::numeric_limits<int>::max();
@@ -154,8 +156,9 @@ cudaError_t LaunchComputeExtendedAmount(Rectangle bounds, AzimuthAndRangeBounds&
     h_az_rg_bounds.range_min = h_az_rg_bounds.azimuth_min = idx_max;
     h_az_rg_bounds.range_max = h_az_rg_bounds.azimuth_max = idx_min;
 
-    cuda::CudaPtr<AzimuthAndRangeBounds> d_az_rg_bounds(1);
-    cuda::CopyH2D(d_az_rg_bounds.Get(), &h_az_rg_bounds);
+    cuda::ScratchBuffer<AzimuthAndRangeBounds> d_az_rg_bounds(1, stream, pool);
+    const cuda::DrainStreamOnUnwind bounds_copy_guard(stream);
+    cuda::CopyOnStream(d_az_rg_bounds.Get(), &h_az_rg_bounds, sizeof(h_az_rg_bounds), cudaMemcpyHostToDevice, stream);
 
     PrepareArguments(&args, tiles, d_vectors, nr_of_vectors, vectors_dt, subswath_info, d_sentinel_1_utils,
                      d_subswath_info, bounds, egm, dem_property, dem_type);
@@ -163,9 +166,10 @@ cudaError_t LaunchComputeExtendedAmount(Rectangle bounds, AzimuthAndRangeBounds&
     dim3 block_dim{20, 20};
     dim3 grid_dim(cuda::GetGridDim(block_dim.x, cuda::GetGridDim(index_step, bounds.width)),
                   cuda::GetGridDim(block_dim.y, cuda::GetGridDim(index_step, bounds.height)));
-    ComputeExtendedAmountKernel<<<grid_dim, block_dim>>>(args, d_az_rg_bounds.Get());
+    ComputeExtendedAmountKernel<<<grid_dim, block_dim, 0, stream>>>(args, d_az_rg_bounds.Get());
 
-    cuda::CopyD2H(&h_az_rg_bounds, d_az_rg_bounds.Get());
+    cuda::CopyOnStream(&h_az_rg_bounds, d_az_rg_bounds.Get(), sizeof(h_az_rg_bounds), cudaMemcpyDeviceToHost, stream);
+    cuda::WaitForCopies(stream);
     cudaError error = cudaGetLastError();
 
     const int azimuth_min = h_az_rg_bounds.azimuth_min;

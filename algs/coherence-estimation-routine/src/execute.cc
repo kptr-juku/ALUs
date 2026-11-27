@@ -17,10 +17,14 @@
 #include <algorithm>
 #include <filesystem>
 #include <future>
+#include <cmath>
+#include <cstdlib>
+#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 
 #include <boost/algorithm/string/join.hpp>
@@ -29,9 +33,12 @@
 #include "algorithm_exception.h"
 #include "alus_log.h"
 #include "aoi_burst_extract.h"
+#include "backgeocoding_geometry.h"
 #include "coh_tiles_generator.h"
 #include "coh_window.h"
 #include "coherence_calc_cuda.h"
+#include "coherence_burst_sink.h"
+#include "coherence_mosaic.h"
 #include "coregistration_controller.h"
 #include "cuda_algorithm_runner.h"
 #include "dem_assistant.h"
@@ -69,6 +76,76 @@ struct TimelineDataset {
     std::vector<std::string> swath_selection;
     std::vector<std::shared_ptr<alus::topsarsplit::TopsarSplit>> splits;
 };
+
+/** Log a small pre-deburst neighborhood at an optional terrain-correction source location. */
+void TraceRadarNeighborhood(const std::string& swath, const alus::s1tbx::SubSwathInfo& info,
+                            const std::vector<GDALDataset*>& coreg, GDALDataset* coherence) {
+    const auto* setting = std::getenv("ALUS_COH_TRACE_RADAR");
+    if (setting == nullptr) {
+        return;
+    }
+    double slant_metres, azimuth_days;
+    char separator;
+    std::istringstream input(setting);
+    if (!(input >> slant_metres >> separator >> azimuth_days) || separator != ',' ||
+        !std::isfinite(slant_metres) || !std::isfinite(azimuth_days)) {
+        throw std::invalid_argument("ALUS_COH_TRACE_RADAR must be slant_metres,azimuth_days_since_2000");
+    }
+    input >> std::ws;
+    if (!input.eof()) {
+        throw std::invalid_argument("Unexpected trailing text in ALUS_COH_TRACE_RADAR");
+    }
+    constexpr double LIGHT_SPEED = 299792458.0;
+    constexpr double SECONDS_PER_DAY = 86400.0;
+    const double range_sample = (slant_metres - info.slr_time_to_first_pixel_ * LIGHT_SPEED) /
+                                info.range_pixel_spacing_;
+    if (range_sample < 0 || range_sample >= info.samples_per_burst_) {
+        return;
+    }
+    const double azimuth_seconds = azimuth_days * SECONDS_PER_DAY;
+    const int tile_width = alus::backgeocoding::BackgeocodingTileWidth(info.samples_per_burst_,
+                                                                    info.lines_per_burst_, false);
+    for (int burst = 0; burst < info.num_of_bursts_; ++burst) {
+        const double burst_line = (azimuth_seconds - info.burst_first_line_time_.at(burst)) /
+                                  info.azimuth_time_interval_;
+        if (burst_line < 0 || burst_line >= info.lines_per_burst_) {
+            continue;
+        }
+        const int col = static_cast<int>(std::round(range_sample));
+        const int row = burst * info.lines_per_burst_ + static_cast<int>(std::round(burst_line));
+        const int x0 = std::max(0, col - 8);
+        const int x1 = std::min(coherence->GetRasterXSize(), col + 9);
+        const int y0 = std::max(burst * info.lines_per_burst_, row - 3);
+        const int y1 = std::min(coherence->GetRasterYSize(), std::min((burst + 1) * info.lines_per_burst_, row + 4));
+        const int width = x1 - x0;
+        const int height = y1 - y0;
+        if (width <= 0 || height <= 0) {
+            continue;
+        }
+        const auto read = [&](GDALDataset* dataset) {
+            std::vector<float> data(static_cast<size_t>(width) * height);
+            CHECK_GDAL_ERROR(dataset->GetRasterBand(1)->RasterIO(GF_Read, x0, y0, width, height, data.data(),
+                                                               width, height, GDT_Float32, 0, 0));
+            return data;
+        };
+        const auto secondary_i = read(coreg.at(2));
+        const auto secondary_q = read(coreg.at(3));
+        const auto values = read(coherence);
+        std::ostringstream trace;
+        trace << std::setprecision(10) << "Radar neighborhood: " << swath << " burst=" << burst + 1
+              << " burst_line=" << burst_line << " range=" << range_sample << " range_tile_width=" << tile_width
+              << " range_tile_offset=" << col % tile_width << " window=" << x0 << ',' << y0 << ',' << width << ','
+              << height << " samples(x,y,secondary_i,secondary_q,coherence)=";
+        for (int j = 0; j < height; ++j) {
+            for (int i = 0; i < width; ++i) {
+                const size_t offset = static_cast<size_t>(j) * width + i;
+                trace << '(' << x0 + i << ',' << y0 + j << ',' << secondary_i[offset] << ',' << secondary_q[offset]
+                      << ',' << values[offset] << ')';
+            }
+        }
+        LOGI << trace.str();
+    }
+}
 }  // namespace
 
 namespace alus::coherenceestimationroutine {
@@ -111,6 +188,43 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
     const auto* d_egm96_values = dem_assistant->GetEgm96Manager()->GetDeviceValues();
 
     const bool apply_etad = !params_.etad_reference.empty();
+    const char* mosaic_setting = std::getenv("ALUS_COH_MOSAIC");
+    const std::string_view mosaic_mode = mosaic_setting ? mosaic_setting : "legacy";
+    if (mosaic_mode != "legacy" && mosaic_mode != "host" && mosaic_mode != "device")
+        throw std::invalid_argument("ALUS_COH_MOSAIC must be legacy, host or device");
+    std::unique_ptr<CoherenceMosaic> mosaic;
+    std::shared_ptr<snapengine::Product> mosaic_target;
+    std::unique_ptr<GDALDataset, decltype(&GDALClose)> mosaic_descriptor(nullptr, GDALClose);
+    if (mosaic_mode != "legacy") {
+        if (apply_etad || params_.wif || reference_swath_selection != std::vector<std::string>{"IW1","IW2","IW3"} ||
+            secondary_swath_selection != reference_swath_selection || std::getenv("ALUS_COH_TRACE_RADAR") ||
+            std::getenv("ALUS_TC_TRACE_PIXEL"))
+            throw std::invalid_argument("Mosaic trial expects three common IWs, no ETAD, per-pixel traces or --wif");
+        std::vector<std::pair<std::vector<int>, std::vector<int>>> axes;
+        for (size_t i = 0; i < reference_splits.size(); ++i) {
+            auto deb = s1tbx::TOPSARDeburstOp::CreateTOPSARDeburstOp(reference_splits[i]->GetTargetProduct());
+            auto target = deb->GetTargetProduct();
+            for (const auto& band : target->GetBands()) target->RemoveBand(band);
+            target->AddBand("coh_" + reference_swath_selection[i] + "_" + polarisation_upper,
+                            snapengine::ProductData::TYPE_FLOAT32);
+            axes.push_back(deb->CoherenceSourceAxes());
+            deb_products.push_back(target);
+        }
+        topsarmerge::TopsarMergeOperator merge(deb_products, std::vector<std::string>(3, polarisation_upper),
+                                               256, 256, output_folder + result_stem + "_mrg");
+        mosaic_target = merge.GetTargetProduct();
+        const int w = mosaic_target->GetSceneRasterWidth(), h = mosaic_target->GetSceneRasterHeight();
+        const char* strip_setting = std::getenv("ALUS_COH_MOSAIC_STRIP");
+        const int strip_width = strip_setting ? std::stoi(strip_setting) : 2048;
+        if (strip_width < 1 || strip_width > w) throw std::invalid_argument("Invalid mosaic strip width");
+        mosaic = std::make_unique<CoherenceMosaic>(w, h, mosaic_mode == "device", strip_width,
+                                                  merge.PlanCoherenceCopies(axes));
+        // Only dimensions and band metadata are consumed by TC when the raster reader is supplied.
+        mosaic_descriptor.reset(GetGDALDriverManager()->GetDriverByName("VRT")->Create("", w, h, 1, GDT_Float32, nullptr));
+        CHECK_GDAL_PTR(mosaic_descriptor.get());
+        // The original unlabeled GDAL MEM band returns zero when TC requests its numeric background.
+        CHECK_GDAL_ERROR(mosaic_descriptor->GetRasterBand(1)->SetNoDataValue(0));
+    }
     std::optional<s1sar::etad::Sentinel1EtadProduct> reference_etad;
     std::optional<s1sar::etad::Sentinel1EtadProduct> secondary_etad;
     if (apply_etad) {
@@ -146,11 +260,26 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
         }
         cor_output_file += apply_etad ? "Orb_etad_Stack" : "Orb_Stack";
 
+        const char* setting = std::getenv("ALUS_COH_TRANSPORT");
+        const std::string_view transport = setting ? setting : "gdal";
+        if (transport != "gdal" && transport != "host" && transport != "device") {
+            throw std::invalid_argument("ALUS_COH_TRANSPORT must be gdal, host or device");
+        }
+        const bool native = transport != "gdal";
+        if (native && mosaic) throw std::invalid_argument("Mosaic trials use GDAL coregistration transport");
+        if (native && (apply_etad || params_.wif || std::getenv("ALUS_COH_TRACE_RADAR"))) {
+            throw std::invalid_argument("Native transport prototype requires non-ETAD processing without raster dumps");
+        }
+        std::optional<coregistration::Coregistration> coreg(std::in_place);
+        auto produce = [&] {
+            coreg->DoWork(d_egm96_values, {d_elevation_tiles, elevation_tiles_length},
+                         params_.mask_out_area_without_elevation, d_elevation_tiles_prop, elevation_tiles_host_prop,
+                         elevation_tile_type);
+        };
         std::vector<GDALDataset*> coreg_output_datasets;
         {
             const auto coreg_start = std::chrono::steady_clock::now();
 
-            coregistration::Coregistration coreg;
             std::shared_ptr<const s1sar::etad::PreparedPair> etad_pair;
             if (apply_etad) {
                 const auto& reference_split = reference_splits.at(reference_index);
@@ -175,16 +304,17 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
                 etad_pair = std::move(prepared_pair);
             }
 
-            coreg.Initialize(reference_splits.at(reference_index), secondary_splits.at(secondary_index), etad_pair);
+            coreg->Initialize(reference_splits.at(reference_index), secondary_splits.at(secondary_index), etad_pair,
+                             native);
 
-            coreg.DoWork(d_egm96_values, {d_elevation_tiles, elevation_tiles_length},
-                         params_.mask_out_area_without_elevation, d_elevation_tiles_prop, elevation_tiles_host_prop,
-                         elevation_tile_type);
-            main_product = coreg.GetReferenceProduct();
-            secondary_product = coreg.GetSecondaryProduct();
-            auto coreg_target_dataset = coreg.GetTargetDataset();
-            coreg_output_datasets = coreg_target_dataset->GetDataset();
-            coreg_target_dataset->ReleaseDataset();
+            if (!native) produce();
+            main_product = coreg->GetReferenceProduct();
+            secondary_product = coreg->GetSecondaryProduct();
+            if (!native) {
+                auto coreg_target_dataset = coreg->GetTargetDataset();
+                coreg_output_datasets = coreg_target_dataset->GetDataset();
+                coreg_target_dataset->ReleaseDataset();
+            }
             LOGI << "S-1 TOPS Coregistration done - "
                  << std::chrono::duration_cast<std::chrono::milliseconds>(
                         (std::chrono::steady_clock::now() - coreg_start))
@@ -224,6 +354,7 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
             }
         }
 
+        if (!native) coreg.reset();
         std::string coh_output_file = boost::filesystem::path(cor_output_file).replace_extension("").string() +
                                       "_coh.tif";
         GDALDataset* coh_dataset = nullptr;
@@ -267,16 +398,12 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
             }
 
             alus::coherence_cuda::GdalTileReader coh_data_reader{coreg_output_datasets};
-
-            alus::BandParams band_params{band_map_out,
-                                         band_count_out,
-                                         coh_data_reader.GetBandXSize(),
-                                         coh_data_reader.GetBandYSize(),
-                                         coh_data_reader.GetBandXMin(),
-                                         coh_data_reader.GetBandYMin()};
+            const int width = native ? main_product->GetSceneRasterWidth() : coh_data_reader.GetBandXSize();
+            const int height = native ? main_product->GetSceneRasterHeight() : coh_data_reader.GetBandYSize();
+            alus::BandParams band_params{band_map_out, band_count_out, width, height, 0, 0};
 
             alus::coherence_cuda::GdalTileWriter coh_data_writer{
-                GetGDALDriverManager()->GetDriverByName("MEM"), band_params, {}, {}};
+                GetGDALDriverManager()->GetDriverByName(mosaic ? "VRT" : "MEM"), band_params, {}, {}};
 
             const auto total_dimension_edge = 4096;
             const auto x_range_tile_size = static_cast<int>(
@@ -284,8 +411,7 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
                 total_dimension_edge);
             const int lines_per_burst = su.subswath_.at(0)->lines_per_burst_;
             const auto y_az_tile_size = lines_per_burst;
-            alus::coherence_cuda::CohTilesGenerator tiles_generator{coh_data_reader.GetBandXSize(),
-                                                                    coh_data_reader.GetBandYSize(),
+            alus::coherence_cuda::CohTilesGenerator tiles_generator{width, height,
                                                                     x_range_tile_size,
                                                                     y_az_tile_size,
                                                                     static_cast<int>(params_.rg_window),
@@ -304,9 +430,28 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
 
             alus::coherence_cuda::CUDAAlgorithmRunner cuda_algo_runner{&coh_data_reader, &coh_data_writer,
                                                                        &tiles_generator, &coherence};
-            cuda_algo_runner.Run();
+            if (native) {
+                const char* slots_env = std::getenv("ALUS_COH_BURST_SLOTS");
+                const std::string_view slots = slots_env ? slots_env : "1";
+                if (slots != "1" && slots != "2") throw std::invalid_argument("ALUS_COH_BURST_SLOTS must be 1 or 2");
+                CoherenceBurstSink sink(transport == "device", width, lines_per_burst, tiles_generator.GetTiles(),
+                                        coherence, coh_data_writer, slots == "2" ? 2 : 1);
+                coreg->SetBurstSink(&sink);
+                produce();
+                coreg->SetBurstSink(nullptr);
+                coreg.reset();
+            } else {
+                if (mosaic) {
+                    mosaic->Prepare(reference_index);
+                    cuda_algo_runner.SetOutputSink([&](const Tile& tile, const float* device, float* host, cudaStream_t stream) {
+                        mosaic->Publish(reference_index, tile, device, host, stream);
+                    });
+                }
+                cuda_algo_runner.Run();
+            }
             coh_dataset = coh_data_writer.GetGdalDataset();
             coh_data_writer.ReleaseGdalDataset();
+            TraceRadarNeighborhood(swath, *su.subswath_.at(0), coreg_output_datasets, coh_dataset);
             LOGI << "Coherence done - "
                  << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - coh_start)
                         .count()
@@ -329,6 +474,10 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
         }
 
         // deburst
+        if (mosaic) {
+            GDALClose(coh_dataset);
+            continue;
+        }
         const auto deb_start = std::chrono::steady_clock::now();
         auto data_reader = std::make_shared<alus::snapengine::custom::GdalImageReader>();
         data_reader->TakeExternalDataset(coh_dataset);
@@ -383,7 +532,10 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
     std::shared_ptr<snapengine::Product> tc_input;
 
     std::string output_file = output_folder + result_stem + "_";
-    if (deb_products.size() == 1) {
+    if (mosaic) {
+        tc_input = mosaic_target;
+        output_file += "Orb_Stack_coh_deb_mrg_IW1_IW2_IW3";
+    } else if (deb_products.size() == 1) {
         tc_input = deb_products.front();
         output_file += (apply_etad ? "Orb_etad_Stack_" : "Orb_Stack_") +
                        s1tbx::Sentinel1Utils(deb_products.front()).GetSubSwathNames().front() + "_coh_deb";
@@ -439,7 +591,9 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
 
     // unfortunately have to assume this downcast is valid, because TC does not use the ImageWriter interface
     GDALDataset* tc_in_dataset = nullptr;
-    if (deb_products.size() > 1U) {
+    if (mosaic) {
+        tc_in_dataset = mosaic_descriptor.get();
+    } else if (deb_products.size() > 1U) {
         tc_in_dataset =
             std::dynamic_pointer_cast<snapengine::custom::GdalImageWriter>(tc_input->GetImageWriter())->GetDataset();
     } else {
@@ -462,11 +616,29 @@ void Execute::CalcSingleCoherence(const std::vector<std::shared_ptr<alus::topsar
                                      ? boost::filesystem::path(output_file).replace_extension("").string() + "_tc.tif"
                                      : predefined_end_result_name;
     tc.RegisterMetadata(metadata_);
+    if (const auto* dump = std::getenv("ALUS_COH_DUMP_MOSAIC")) {
+        if (mosaic) mosaic->Dump(dump);
+        else {
+            auto* copy = GetGDALDriverManager()->GetDriverByName("GTiff")->CreateCopy(
+                dump, tc_in_dataset, false, nullptr, nullptr, nullptr);
+            CHECK_GDAL_PTR(copy);
+            GDALClose(copy);
+        }
+    }
+    if (mosaic) tc.SetSourceReader([&](Rectangle r, float* dst, cudaStream_t stream) { mosaic->Read(r, dst, stream); });
     tc.ExecuteTerrainCorrection(tc_output_file, x_tile_size, y_tile_size);
+    if (mosaic) mosaic->Report();
     LOGI << "Terrain correction done - "
          << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tc_start).count()
          << "ms";
     LOGI << "Algorithm completed, output file @ " << tc_output_file;
+    if (std::getenv("ALUS_COH_TAIL_DIAGNOSTIC")) {
+        LOGI << "Tail: begin GPU sync";
+        CHECK_CUDA_ERR(cudaDeviceSynchronize());
+        LOGI << "Tail: begin output flush";
+        tc.GetOutputDataset().second->FlushCache();
+        LOGI << "Tail: output flushed; releasing TC and products";
+    }
 }
 
 void Execute::RunSinglePair(alus::cuda::CudaInit& cuda_init, size_t) {
@@ -511,7 +683,9 @@ void Execute::RunSinglePair(alus::cuda::CudaInit& cuda_init, size_t) {
     const std::string reference_name = reference_splits.front()->GetTargetProduct()->GetName();
     CalcSingleCoherence(reference_splits, secondary_splits, reference_swath_selection, secondary_swath_selection,
                         reference_name, dem_assistant.get());
+    if (std::getenv("ALUS_COH_TAIL_DIAGNOSTIC")) LOGI << "Tail: pair products released; begin DEM release";
     dem_assistant->GetElevationManager()->ReleaseFromDevice();
+    if (std::getenv("ALUS_COH_TAIL_DIAGNOSTIC")) LOGI << "Tail: DEM released; begin split cleanup";
 }
 
 void Execute::RunTimeline(alus::cuda::CudaInit& cuda_init, size_t) {

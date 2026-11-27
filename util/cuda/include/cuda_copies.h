@@ -13,11 +13,46 @@
  */
 #pragma once
 
+#include <exception>
+
 #include "cuda_runtime_api.h"
 #include "cuda_util.h"
 
 namespace alus {  // NOLINT TODO: concatenate namespace and remove nolint after migrating to cuda 11+
 namespace cuda {
+
+/** Copy on an explicit stream, preserving synchronous copy semantics on the default path. */
+inline void CopyOnStream(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t stream) {
+    if (stream == nullptr) {
+        CHECK_CUDA_ERR(cudaMemcpy(dst, src, bytes, kind));
+    } else {
+        CHECK_CUDA_ERR(cudaMemcpyAsync(dst, src, bytes, kind, stream));
+    }
+}
+
+/** Wait before consuming or releasing host memory used by explicit-stream copies. */
+inline void WaitForCopies(cudaStream_t stream) {
+    if (stream != nullptr) {
+        CHECK_CUDA_ERR(cudaStreamSynchronize(stream));
+    }
+}
+
+/** Drain pending transfers before their host buffers go out of scope on an error. */
+class DrainStreamOnUnwind {
+public:
+    explicit DrainStreamOnUnwind(cudaStream_t stream) : stream_(stream) {}
+    ~DrainStreamOnUnwind() {
+        if (stream_ != nullptr && std::uncaught_exceptions() > uncaught_) {
+            REPORT_WHEN_CUDA_ERR(cudaStreamSynchronize(stream_));
+        }
+    }
+    DrainStreamOnUnwind(const DrainStreamOnUnwind&) = delete;
+    DrainStreamOnUnwind& operator=(const DrainStreamOnUnwind&) = delete;
+
+private:
+    cudaStream_t stream_;
+    int uncaught_ = std::uncaught_exceptions();
+};
 
 /**
     Small wrappers around cudaMemcpy using logical size over bytesize, verifying that pointer types match

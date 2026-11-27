@@ -13,6 +13,8 @@
  */
 #pragma once
 
+#include <functional>
+
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -54,6 +56,8 @@ public:
                                                  std::string_view output_filename);
 
     void RegisterMetadata(common::metadata::Container md) { metadata_output_ = md; }
+    using SourceReader = std::function<void(Rectangle, float*, cudaStream_t)>;
+    void SetSourceReader(SourceReader reader) { source_reader_ = std::move(reader); }
     void ExecuteTerrainCorrection(std::string_view output_file_name, size_t tile_width, size_t tile_height,
                                   bool output_db_values = false);
 
@@ -67,6 +71,7 @@ public:
     std::pair<std::string, std::shared_ptr<GDALDataset>> GetOutputDataset() const;
 
 private:
+    SourceReader source_reader_;
     GDALDataset* input_ds_;
     const RangeDopplerTerrainMetadata& metadata_;
     [[maybe_unused]] snapengine::geocoding::Geocoding* target_geocoding_{};

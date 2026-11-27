@@ -2,6 +2,7 @@
 list(APPEND BACKGEOCODING_SOURCES
         ${CMAKE_CURRENT_LIST_DIR}/src/backgeocoding.cc
         ${CMAKE_CURRENT_LIST_DIR}/src/backgeocoding_controller.cc
+        ${CMAKE_CURRENT_LIST_DIR}/src/backgeocoding_pipeline.cc
         ${CMAKE_CURRENT_LIST_DIR}/src/backgeocoding_worker.cc
         ${CMAKE_CURRENT_LIST_DIR}/src/bilinear.cu
         ${CMAKE_CURRENT_LIST_DIR}/src/deramp_demod.cu
@@ -47,4 +48,5 @@ target_link_libraries(backgeocoding-static
         cuda-util-static
         snap-engine-static
         Boost::program_options
+        PRIVATE ${CMAKE_DL_LIBS}
         )

@@ -35,7 +35,8 @@ struct BilinearParams {
 };
 
 cudaError_t LaunchBilinearInterpolation(double* x_pixels, double* y_pixels, double* demod_phase, double* demod_i,
-                                        double* demod_q, BilinearParams params, float* results_i, float* results_q);
+                                        double* demod_q, BilinearParams params, float* results_i, float* results_q,
+                                        cudaStream_t stream = nullptr);
 
 }  // namespace backgeocoding
 }  // namespace alus

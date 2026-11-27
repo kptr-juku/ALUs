@@ -83,6 +83,11 @@ void CUDAAlgorithmRunner::ThreadRun(CUDAAlgorithmRunner* algo, ThreadParams* par
 
             algo->algo_->TileCalc(tile, ctx);
             const size_t tile_out_sz = ctx.d_tile_out.GetElemCount();
+            if (algo->output_sink_) {
+                algo->output_sink_(tile_out, ctx.d_tile_out.Get(), ctx.h_buffer.Get(), ctx.stream);
+                CHECK_CUDA_ERRORS(cudaStreamSynchronize(ctx.stream));
+                continue;
+            }
             cuda::CopyArrayAsyncD2H(ctx.h_buffer.Get(), ctx.d_tile_out.Get(), tile_out_sz, ctx.stream);
             CHECK_CUDA_ERRORS(cudaStreamSynchronize(ctx.stream));
             {

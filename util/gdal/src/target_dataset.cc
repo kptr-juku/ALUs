@@ -59,17 +59,9 @@ void TargetDataset<OutputType>::WriteRectangle(OutputType* from, Rectangle area,
                                     " are not acceptable parameters for width and height.");
     }
 
-    GDALRasterBand* band = nullptr;
-    std::mutex* mutex = nullptr;
-    if (dataset_per_band_) {
-        band = datasets_.at(band_nr - 1)->GetRasterBand(1);
-        mutex = &mutexes_.at(band_nr - 1);
-    } else {
-        band = datasets_.at(0)->GetRasterBand(band_nr);
-        mutex = &mutexes_.at(0);
-    }
-
-    std::unique_lock lock(*mutex);
+    const auto dataset_index = dataset_per_band_ ? band_nr - 1 : 0;
+    std::unique_lock lock(mutexes_.at(dataset_index));
+    auto* band = datasets_.at(dataset_index)->GetRasterBand(dataset_per_band_ ? 1 : band_nr);
     CHECK_GDAL_ERROR(band->RasterIO(GF_Write, area.x, area.y, area.width, area.height, from, area.width, area.height,
                                     gdal_data_type_, 0, 0));
 }

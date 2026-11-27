@@ -141,12 +141,15 @@ inline __device__ double GetZeroDopplerTime(double line_time_interval,
                                             snapengine::PosVector earth_point,
                                             snapengine::OrbitStateVectorComputation* orbit,
                                             const int num_orbit_vec,
-                                            const double dt) {
+                                            const double dt,
+                                            const snapengine::OrbitStateVectorComputation* cache = nullptr,
+                                            int* iteration_count = nullptr) {
     double first_vec_time = 0.0;
     double second_vec_time = 0.0;
     double first_vec_freq = 0.0;
     double second_vec_freq = 0.0;
 
+    int bracket = 0;
     for (int i = 0; i < num_orbit_vec; i++) {
         snapengine::OrbitStateVectorComputation orb = orbit[i];
 
@@ -157,6 +160,7 @@ inline __device__ double GetZeroDopplerTime(double line_time_interval,
         } else {
             second_vec_time = orb.timeMjd_;
             second_vec_freq = current_freq;
+            bracket = i - 1;
             break;
         }
     }
@@ -176,19 +180,28 @@ inline __device__ double GetZeroDopplerTime(double line_time_interval,
 
     const int total_iterations = (int)(diff_time / abs_line_time_interval) + 1;
     int num_iterations = 0;
+    int node = 0;
     while (diff_time > abs_line_time_interval && num_iterations <= total_iterations) {
         mid_time = (upper_bound_time + lower_bound_time) / 2.0;
 
-        orbitstatevectors::PositionVelocity posvel =
-            orbitstatevectors::GetPositionVelocity(mid_time, orbit, num_orbit_vec, dt);
+        orbitstatevectors::PositionVelocity posvel;
+        if (cache && node < snapengine::ORBIT_CACHE_NODES) {
+            const auto& cached = cache[bracket * snapengine::ORBIT_CACHE_NODES + node];
+            posvel = {{cached.xPos_, cached.yPos_, cached.zPos_}, {cached.xVel_, cached.yVel_, cached.zVel_}};
+        } else {
+            posvel = orbitstatevectors::GetPositionVelocity(mid_time, orbit, num_orbit_vec, dt);
+        }
+        if (iteration_count) ++*iteration_count;
         mid_freq = getDopplerFrequency(earth_point, posvel.position, posvel.velocity, wavelength);
 
         if (mid_freq * lower_bound_freq > 0.0) {
             lower_bound_time = mid_time;
             lower_bound_freq = mid_freq;
+            if (cache && node < snapengine::ORBIT_CACHE_NODES) node = 2 * node + 2;
         } else if (mid_freq * upper_bound_freq > 0.0) {
             upper_bound_time = mid_time;
             upper_bound_freq = mid_freq;
+            if (cache && node < snapengine::ORBIT_CACHE_NODES) node = 2 * node + 1;
             // TODO: there might be an accuracy bug here because we are missing a compare delta, but what is the delta?
         } else if (mid_freq == 0.0) {
             return mid_time;

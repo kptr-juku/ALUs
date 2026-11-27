@@ -41,6 +41,14 @@ public:
                         std::vector<std::string> selected_polarisations, int tile_width, int tile_height,
                         std::string_view output_path);
     void Compute();
+    struct CoherenceCopy {
+        int swath;
+        Rectangle source;
+        int target_x, target_y;
+    };
+    /** Compose the normal merge tile rules with single-IW deburst axes into disjoint destination rectangles. */
+    std::vector<CoherenceCopy> PlanCoherenceCopies(
+        const std::vector<std::pair<std::vector<int>, std::vector<int>>>& axes) const;
     std::shared_ptr<snapengine::Product> GetTargetProduct() const;
     TopsarMergeOperator() = delete;
     TopsarMergeOperator(const TopsarMergeOperator&) = delete;

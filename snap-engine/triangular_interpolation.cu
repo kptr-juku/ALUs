@@ -13,6 +13,11 @@
  */
 #include "triangular_interpolation_computation.h"
 
+#include <optional>
+#include <type_traits>
+
+#include "cuda_copies.h"
+#include "cuda_scratch_buffer.h"
 #include "cuda_util.h"
 
 namespace alus {
@@ -63,7 +68,7 @@ inline __device__ long CoordToIndex(const double coord, const double coord0, con
 }
 
 __global__ void FindValidTriangles(delaunay::DelaunayTriangle2D* triangles, TriangleInterpolationParams params,
-                                   Zdata* zdata, Zdataabc* abc, TriangleDto* dtos, int* selected_triangles,
+                                   Zdata* zdata, Zdataabc* abc, TriangleDto* dtos, unsigned int* selected_triangles,
                                    unsigned int* amount_of_triangles) {
     const size_t idx = threadIdx.x + (blockDim.x * blockIdx.x);
     size_t accepted_index;
@@ -87,6 +92,9 @@ __global__ void FindValidTriangles(delaunay::DelaunayTriangle2D* triangles, Tria
     const int ny = params.window.pixels;
 
     triangle = triangles[idx];
+    if (triangle.a_index < 0 || triangle.b_index < 0 || triangle.c_index < 0) {
+        return;
+    }
 
     // store triangle coordinates in local variables
     dto.vx[0] = triangle.ax;
@@ -160,14 +168,20 @@ __global__ void FindValidTriangles(delaunay::DelaunayTriangle2D* triangles, Tria
     dtos[accepted_index] = dto;
 }
 
-__global__ void Interpolate(Zdata* zdata, Zdataabc* abc, TriangleDto* dtos, InterpolationParams params) {
+enum class InterpolationPass { LEGACY, CLAIM, WRITE_OWNED };
+
+template <bool KEEP_COUNT_ON_DEVICE, InterpolationPass PASS>
+__global__ void Interpolate(Zdata* zdata, Zdataabc* abc, TriangleDto* dtos, InterpolationParams params,
+                            const unsigned int* device_accepted_count, const unsigned int* selected_triangles,
+                            unsigned int* owners) {
     const unsigned int index = blockIdx.x + (blockIdx.y * gridDim.x);
     const size_t abc_index = index * params.z_data_count;
     TriangleDto dto;
     const double x_min = params.window.linelo;
     const double y_min = params.window.pixlo;
 
-    if (index >= params.accepted_triangles) {
+    const size_t accepted_count = KEEP_COUNT_ON_DEVICE ? *device_accepted_count : params.accepted_triangles;
+    if (index >= accepted_count) {
         return;
     }
     dto = dtos[index];
@@ -181,39 +195,59 @@ __global__ void Interpolate(Zdata* zdata, Zdataabc* abc, TriangleDto* dtos, Inte
                 continue;
             }
 
-            for (int d = 0; d < params.z_data_count; d++) {
-                double result = abc[abc_index + d].a * dto.xp + abc[abc_index + d].b * dto.yp + abc[abc_index + d].c;
-                zdata[d].output_arr[i * zdata[d].output_height + j] = result;
-                int int_result = (int)floor(result);
-                atomicMin(&zdata[d].min_int, int_result);
-                atomicMax(&zdata[d].max_int, int_result);
+            if constexpr (PASS == InterpolationPass::CLAIM) {
+                const size_t pixel = static_cast<size_t>(i) * params.window.pixels + j;
+                atomicMin(&owners[pixel], selected_triangles[index]);
+            } else {
+                bool owns_pixel = true;
+                if constexpr (PASS == InterpolationPass::WRITE_OWNED) {
+                    const size_t pixel = static_cast<size_t>(i) * params.window.pixels + j;
+                    owns_pixel = owners[pixel] == selected_triangles[index];
+                }
+                for (int d = 0; d < params.z_data_count; d++) {
+                    double result =
+                        abc[abc_index + d].a * dto.xp + abc[abc_index + d].b * dto.yp + abc[abc_index + d].c;
+                    if (owns_pixel) {
+                        zdata[d].output_arr[i * zdata[d].output_height + j] = result;
+                    }
+                    // Keep the existing conservative source bounds even on the shared edge.
+                    int int_result = (int)floor(result);
+                    atomicMin(&zdata[d].min_int, int_result);
+                    atomicMax(&zdata[d].max_int, int_result);
+                }
             }
         }
     }
 }
 
 cudaError_t LaunchInterpolation(delaunay::DelaunayTriangle2D* triangles, Zdata* zdata,
-                                TriangleInterpolationParams params) {
+                                TriangleInterpolationParams params, bool keep_count_on_device, cudaStream_t stream,
+                                cudaMemPool_t pool) {
     dim3 block_size(512);
     dim3 grid_size(cuda::GetGridDim(512, params.triangle_count));
-    Zdataabc* device_abc;
-    TriangleDto* device_dtos;
-    int* selected_triangles;
-    unsigned int* amount_of_triangles;
-    unsigned int accepted_triangles;
+    cuda::ScratchBuffer<unsigned int> selected_triangles(params.triangle_count, stream, pool);
+    cuda::ScratchBuffer<unsigned int> amount_of_triangles(1, stream, pool);
+    cuda::ScratchBuffer<Zdataabc> device_abc(params.triangle_count * params.z_data_count, stream, pool);
+    cuda::ScratchBuffer<TriangleDto> device_dtos(params.triangle_count, stream, pool);
+    unsigned int accepted_triangles = 0;
+    const cuda::DrainStreamOnUnwind count_copy_guard(stream);
 
-    CHECK_CUDA_ERR(cudaMalloc(&selected_triangles, params.triangle_count * sizeof(int)));
-    CHECK_CUDA_ERR(cudaMalloc(&amount_of_triangles, sizeof(unsigned int)));
-    CHECK_CUDA_ERR(cudaMalloc(&device_abc, params.triangle_count * params.z_data_count * sizeof(Zdataabc)));
-    CHECK_CUDA_ERR(cudaMalloc(&device_dtos, params.triangle_count * sizeof(TriangleDto)));
+    if (stream == nullptr) {
+        CHECK_CUDA_ERR(cudaMemset(amount_of_triangles.Get(), 0, sizeof(unsigned int)));
+    } else {
+        CHECK_CUDA_ERR(cudaMemsetAsync(amount_of_triangles.Get(), 0, sizeof(unsigned int), stream));
+    }
 
-    CHECK_CUDA_ERR(cudaMemset(amount_of_triangles, 0, sizeof(unsigned int)));
-
-    FindValidTriangles<<<grid_size, block_size>>>(triangles, params, zdata, device_abc, device_dtos, selected_triangles,
-                                                  amount_of_triangles);
+    FindValidTriangles<<<grid_size, block_size, 0, stream>>>(triangles, params, zdata, device_abc.Get(),
+                                                            device_dtos.Get(), selected_triangles.Get(),
+                                                            amount_of_triangles.Get());
     cudaError_t result = cudaGetLastError();
 
-    CHECK_CUDA_ERR(cudaMemcpy(&accepted_triangles, amount_of_triangles, sizeof(unsigned int), cudaMemcpyDeviceToHost));
+    if (!keep_count_on_device) {
+        cuda::CopyOnStream(&accepted_triangles, amount_of_triangles.Get(), sizeof(accepted_triangles),
+                           cudaMemcpyDeviceToHost, stream);
+        cuda::WaitForCopies(stream);
+    }
 
     InterpolationParams params2;
     params2.z_data_count = params.z_data_count;
@@ -223,7 +257,9 @@ cudaError_t LaunchInterpolation(delaunay::DelaunayTriangle2D* triangles, Zdata* 
     params2.accepted_triangles = accepted_triangles;
     params2.window = params.window;
 
-    int grid_dim = (int)sqrt(accepted_triangles);
+    // Both kernels use the same stream. The consumer can read the counter after compaction completes.
+    const size_t launch_count = keep_count_on_device ? params.triangle_count : accepted_triangles;
+    int grid_dim = static_cast<int>(sqrt(static_cast<double>(launch_count)));
     grid_dim++;
 
     dim3 interpolation_grid_size(grid_dim, grid_dim);
@@ -231,12 +267,43 @@ cudaError_t LaunchInterpolation(delaunay::DelaunayTriangle2D* triangles, Zdata* 
     // TODO investigate further
     // block size dimension has major impact the kernel compute time on different GPUs
     dim3 interpolation_block_size(8, 8);
-    Interpolate<<<interpolation_grid_size, interpolation_block_size>>>(zdata, device_abc, device_dtos, params2);
+    std::optional<cuda::ScratchBuffer<unsigned int>> owners;
+    if (params.deterministic_ownership) {
+        const auto pixels = static_cast<size_t>(params.window.lines) * params.window.pixels;
+        owners.emplace(pixels, stream, pool);
+        CHECK_CUDA_ERR(cudaMemsetAsync(owners->Get(), 0xff, pixels * sizeof(unsigned int), stream));
+        // Original triangle indices, unlike compaction indices, do not depend on block scheduling.
+        const auto launch_owned = [&](auto device_count) {
+            constexpr bool USE_DEVICE_COUNT = decltype(device_count)::value;
+            Interpolate<USE_DEVICE_COUNT, InterpolationPass::CLAIM>
+                <<<interpolation_grid_size, interpolation_block_size, 0, stream>>>(
+                    zdata, device_abc.Get(), device_dtos.Get(), params2, amount_of_triangles.Get(),
+                    selected_triangles.Get(), owners->Get());
+            CHECK_CUDA_ERR(cudaGetLastError());
+            Interpolate<USE_DEVICE_COUNT, InterpolationPass::WRITE_OWNED>
+                <<<interpolation_grid_size, interpolation_block_size, 0, stream>>>(
+                    zdata, device_abc.Get(), device_dtos.Get(), params2, amount_of_triangles.Get(),
+                    selected_triangles.Get(), owners->Get());
+        };
+        if (keep_count_on_device) {
+            launch_owned(std::true_type{});
+        } else {
+            launch_owned(std::false_type{});
+        }
+        CHECK_CUDA_ERR(cudaGetLastError());
+        owners->Release();
+    } else if (keep_count_on_device) {
+        Interpolate<true, InterpolationPass::LEGACY><<<interpolation_grid_size, interpolation_block_size, 0, stream>>>(
+            zdata, device_abc.Get(), device_dtos.Get(), params2, amount_of_triangles.Get(), nullptr, nullptr);
+    } else {
+        Interpolate<false, InterpolationPass::LEGACY><<<interpolation_grid_size, interpolation_block_size, 0, stream>>>(
+            zdata, device_abc.Get(), device_dtos.Get(), params2, nullptr, nullptr, nullptr);
+    }
 
-    CHECK_CUDA_ERR(cudaFree(device_abc));
-    CHECK_CUDA_ERR(cudaFree(selected_triangles));
-    CHECK_CUDA_ERR(cudaFree(amount_of_triangles));
-    CHECK_CUDA_ERR(cudaFree(device_dtos));
+    device_abc.Release();
+    selected_triangles.Release();
+    amount_of_triangles.Release();
+    device_dtos.Release();
     return result;
 }
 

@@ -920,6 +920,37 @@ void TOPSARDeburstOp::Initialize() {
     }
 }
 
+std::pair<std::vector<int>, std::vector<int>> TOPSARDeburstOp::CoherenceSourceAxes() const {
+    if (num_of_sub_swath_ != 1) throw std::logic_error("Expected a split subswath");
+    const auto& sw = *su_->subswath_.front();
+    std::vector<int> cols(target_width_, -1), rows(target_height_, -1);
+    const auto valid_x = [&](int x) {
+        const double slr = target_slant_range_time_to_first_pixel_ + x * target_delta_slant_range_time_;
+        return slr >= sw.slr_time_to_first_valid_pixel_ && slr <= sw.slr_time_to_last_valid_pixel_;
+    };
+    const auto valid_y = [&](int y) {
+        const double t = target_first_line_time_ + y * target_line_time_interval_;
+        return t >= sw.burst_first_valid_line_time_.front() && t < sw.burst_last_line_time_.back();
+    };
+    for (const auto& r : target_rectangles_) {
+        if (r.y == 0 && (valid_x(r.x) || valid_x(r.x + r.width - 1))) {
+            const int x0 = std::max(r.x, ComputeXMin(sw));
+            const int sx = static_cast<int>(std::round(((target_slant_range_time_to_first_pixel_ +
+                x0 * target_delta_slant_range_time_) - sw.slr_time_to_first_pixel_) / target_delta_slant_range_time_));
+            for (int x = x0; x < std::min(r.x + r.width, ComputeXMax(sw) + 1); ++x) cols[x] = sx + x - x0;
+        }
+        if (r.x == 0 && (valid_y(r.y) || valid_y(r.y + r.height - 1))) {
+            for (int y = std::max(r.y, ComputeYMin(sw)); y < std::min(r.y + r.height, ComputeYMax(sw) + 1); ++y) {
+                BurstInfo info{};
+                if (GetLineIndicesInSourceProduct(y, sw, info)) {
+                    rows[y] = info.sy1 != -1 && info.target_time > info.mid_time ? info.sy1 : info.sy0;
+                }
+            }
+        }
+    }
+    return {std::move(cols), std::move(rows)};
+}
+
 void TOPSARDeburstOp::ComputeTileStack(
     std::unordered_map<std::shared_ptr<snapengine::Band>, std::shared_ptr<snapengine::ITile>>& target_tiles,
     const snapengine::custom::Rectangle& target_rectangle, const std::shared_ptr<ceres::IProgressMonitor>& pm) {

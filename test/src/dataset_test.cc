@@ -39,6 +39,19 @@ TEST_F(DatasetTest, onInvalidFilenameThrows) {
     ASSERT_THROW(auto a = alus::Dataset<double>(filename), alus::DatasetError);
 }
 
+TEST_F(DatasetTest, CacheFailureIsRethrownAfterTheCacheThreadJoins) {
+    auto* driver = GetGDALDriverManager()->GetDriverByName("MEM");
+    ASSERT_NE(driver, nullptr);
+    auto* backing = driver->Create("", 4, 4, 1, GDT_Float64, nullptr);
+    ASSERT_NE(backing, nullptr);
+    double geotransform[6]{0, 1, 0, 0, 0, -1};
+    ASSERT_EQ(backing->SetGeoTransform(geotransform), CE_None);
+    alus::Dataset<double> input(*backing);  // Takes ownership.
+    input.SetReadingArea({0, 4, 1, 1});
+    input.TryToCacheImage();
+    EXPECT_THROW(input.GetGdalDataset(), alus::DatasetError);
+}
+
 TEST_F(DatasetTest, loadsValidTifFile) {
     auto ds = alus::Dataset<double>(TIF_PATH_1);
     ds.LoadRasterBand(1);

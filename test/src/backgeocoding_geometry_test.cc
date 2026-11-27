@@ -43,5 +43,27 @@ TEST(BackgeocodingGeometry, PixelCountDoesNotMultiplyAsSignedInt) {
     EXPECT_EQ(CheckedPixelCount(Rectangle{0, 0, 0, 10}), 0);
 }
 
+TEST(BackgeocodingGeometry, BenchmarkScheduleDefaultsAndOverrides) {
+    const auto default_schedule = ParseBackgeocodingSchedule("", "");
+    EXPECT_FALSE(default_schedule.full_burst);
+    EXPECT_EQ(default_schedule.workers, 9);
+    EXPECT_EQ(ParseBackgeocodingSchedule("range", "2").workers, 2);
+    EXPECT_TRUE(ParseBackgeocodingSchedule("burst", "").full_burst);
+    EXPECT_EQ(ParseBackgeocodingSchedule("burst", "").workers, 1);
+    EXPECT_EQ(ParseBackgeocodingSchedule("burst", "2").workers, 2);
+    EXPECT_THROW(ParseBackgeocodingSchedule("burst", "3"), std::invalid_argument);
+    EXPECT_THROW(ParseBackgeocodingSchedule("range", "0"), std::invalid_argument);
+    EXPECT_THROW(ParseBackgeocodingSchedule("range", "2x"), std::invalid_argument);
+    EXPECT_THROW(ParseBackgeocodingSchedule("swath", ""), std::invalid_argument);
+}
+
+TEST(BackgeocodingGeometry, FullBurstWidthAndClippedRangeWidth) {
+    EXPECT_EQ(BackgeocodingTileWidth(27008, 1512, false), 2645);
+    EXPECT_EQ(BackgeocodingTileWidth(27008, 1512, true), 27008);
+    EXPECT_EQ(BackgeocodingTileWidth(10, 1512, false), 10);
+    EXPECT_EQ(BackgeocodingTileWidth(10, 5000000, false), 1);
+    EXPECT_THROW(BackgeocodingTileWidth(10, 0, false), std::invalid_argument);
+}
+
 }  // namespace
 }  // namespace alus::backgeocoding

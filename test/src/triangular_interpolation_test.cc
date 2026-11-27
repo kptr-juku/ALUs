@@ -11,13 +11,16 @@
  * You should have received a copy of the GNU General Public License along
  * with this program; if not, see http://www.gnu.org/licenses/
  */
+#include <array>
 #include <fstream>
+#include <limits>
 #include <vector>
 
 #include "gmock/gmock.h"
 
 #include "comparators.h"
 #include "cuda_friendly_object.h"
+#include "cuda_ptr.h"
 #include "cuda_util.h"
 
 #include "backgeocoding_constants.h"
@@ -25,6 +28,104 @@
 #include "triangular_interpolation_computation.h"
 
 namespace {
+
+TEST(TriangularInterpolation, SharedEdgeHasStableOwnerAndKeepsSourceBounds) {
+    using alus::delaunay::DelaunayTriangle2D;
+    using namespace alus::snapengine::triangularinterpolation;
+    const std::array<DelaunayTriangle2D, 2> triangles{{
+        {0, 0, 4, 0, 0, 4, 0, 1, 2},
+        {4, 0, 4, 4, 0, 4, 3, 4, 5},
+    }};
+    // Two deliberately different planes make the winning write observable at (2, 2).
+    const std::array<double, 6> input{3.0, 3.0, 3.0, 7.0, 7.0, 7.0};
+    alus::cuda::CudaPtr<DelaunayTriangle2D> device_triangles(triangles.size());
+    alus::cuda::CudaPtr<double> device_input(input.size());
+    alus::cuda::CudaPtr<double> device_output(1);
+    alus::cuda::CudaPtr<Zdata> device_data(1);
+    ASSERT_EQ(cudaMemcpy(device_triangles.Get(), triangles.data(), sizeof(triangles), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(device_input.Get(), input.data(), sizeof(input), cudaMemcpyHostToDevice), cudaSuccess);
+    const Zdata init{device_input.Get(), 1, input.size(), device_output.Get(), 1, 1,
+                     std::numeric_limits<int>::max(), std::numeric_limits<int>::lowest()};
+    const TriangleInterpolationParams params{triangles.size(), 1, 1, 1, 1, 0, -9999, {2, 2, 2, 2, 1, 1}, true};
+    for (const bool device_count : {false, true}) {
+        ASSERT_EQ(cudaMemcpy(device_data.Get(), &init, sizeof(init), cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(LaunchInterpolation(device_triangles.Get(), device_data.Get(), params, device_count), cudaSuccess);
+        double output;
+        Zdata bounds;
+        ASSERT_EQ(cudaMemcpy(&output, device_output.Get(), sizeof(output), cudaMemcpyDeviceToHost), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(&bounds, device_data.Get(), sizeof(bounds), cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_EQ(output, 3.0);
+        EXPECT_EQ(bounds.min_int, 3);
+        EXPECT_EQ(bounds.max_int, 7);
+    }
+}
+
+TEST(TriangularInterpolation, DeviceCountHandlesAcceptedAndRejectedTriangles) {
+    using alus::delaunay::DelaunayTriangle2D;
+    using namespace alus::snapengine::triangularinterpolation;
+
+    const std::array<DelaunayTriangle2D, 2> triangles{{
+        {10, 10, 14, 10, 10, 14, 0, 1, 2},  // Outside the output window.
+        {0, 0, 4, 0, 0, 4, 0, 1, 2},
+    }};
+    const std::array<double, 3> input{7.0, 7.0, 7.0};
+    alus::cuda::CudaPtr<DelaunayTriangle2D> device_triangles(triangles.size());
+    alus::cuda::CudaPtr<double> device_input(input.size());
+    alus::cuda::CudaPtr<double> device_output(1);
+    alus::cuda::CudaPtr<Zdata> device_data(1);
+    ASSERT_EQ(cudaMemcpy(device_triangles.Get(), triangles.data(), sizeof(triangles), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(device_input.Get(), input.data(), sizeof(input), cudaMemcpyHostToDevice), cudaSuccess);
+
+    constexpr double untouched = -9999.0;
+    constexpr int initial_min = std::numeric_limits<int>::max();
+    constexpr int initial_max = std::numeric_limits<int>::lowest();
+    struct TestStream {
+        cudaStream_t value = nullptr;
+        ~TestStream() {
+            if (value != nullptr) {
+                REPORT_WHEN_CUDA_ERR(cudaStreamDestroy(value));
+            }
+        }
+    } worker_stream;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&worker_stream.value, cudaStreamNonBlocking), cudaSuccess);
+    struct LaunchMode {
+        bool keep_count_on_device;
+        cudaStream_t stream;
+    };
+    for (const auto mode : {LaunchMode{false, nullptr}, LaunchMode{true, nullptr},
+                            LaunchMode{false, worker_stream.value}}) {
+        for (const bool has_accepted_triangle : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << mode.keep_count_on_device << " / " << mode.stream << " / " << has_accepted_triangle);
+            const Zdata initial_data{device_input.Get(), 1, input.size(), device_output.Get(),
+                                     1, 1, initial_min, initial_max};
+            const TriangleInterpolationParams params{
+                has_accepted_triangle ? triangles.size() : 1, 1, 1.0, 1.0, 1.0, 0.0, untouched, {1, 1, 1, 1, 1, 1}};
+            ASSERT_EQ(cudaMemcpy(device_output.Get(), &untouched, sizeof(untouched), cudaMemcpyHostToDevice),
+                      cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(device_data.Get(), &initial_data, sizeof(initial_data), cudaMemcpyHostToDevice),
+                      cudaSuccess);
+            if (mode.stream != nullptr) {
+                ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+            }
+            ASSERT_EQ(LaunchInterpolation(device_triangles.Get(), device_data.Get(), params, mode.keep_count_on_device,
+                                          mode.stream),
+                      cudaSuccess);
+            if (mode.stream != nullptr) {
+                ASSERT_EQ(cudaStreamSynchronize(mode.stream), cudaSuccess);
+            }
+            double output;
+            Zdata result;
+            ASSERT_EQ(cudaMemcpy(&output, device_output.Get(), sizeof(output), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(&result, device_data.Get(), sizeof(result), cudaMemcpyDeviceToHost), cudaSuccess);
+            EXPECT_DOUBLE_EQ(output, has_accepted_triangle ? 7.0 : untouched);
+            EXPECT_EQ(result.min_int, has_accepted_triangle ? 7 : initial_min);
+            EXPECT_EQ(result.max_int, has_accepted_triangle ? 7 : initial_max);
+        }
+    }
+}
 
 class TriangularInterpolationTester : public alus::cuda::CudaFriendlyObject {
 private:

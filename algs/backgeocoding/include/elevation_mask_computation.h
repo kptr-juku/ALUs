@@ -23,7 +23,7 @@ namespace alus::backgeocoding {
 
 struct ElevationMaskData {
     size_t size;  // all 4 of the following arrays have the same size, which is in here.
-    int* not_null_counter;
+    unsigned int* device_has_valid_pixel;
     double* device_x_points;
     double* device_y_points;
     double* device_lat_array;
@@ -34,6 +34,6 @@ struct ElevationMaskData {
     dem::Type dem_type;
 };
 
-cudaError_t LaunchElevationMask(ElevationMaskData data);
+cudaError_t LaunchElevationMask(ElevationMaskData data, cudaStream_t stream = nullptr);
 
 }  // namespace alus::backgeocoding

@@ -19,15 +19,32 @@
 
 #include "alus_log.h"
 #include "backgeocoding_geometry.h"
+#include "cuda_copies.h"
 #include "cuda_ptr.h"
 #include "cuda_util.h"
 
 namespace alus::backgeocoding {
+namespace {
 
-void BackgeocodingController::BackgeocodingWorker::Work() {
+template <typename T>
+void PrepareDeviceBuffer(cuda::CudaPtr<T>& buffer, size_t count) {
+    if (buffer.Get() == nullptr) {
+        buffer = cuda::CudaPtr<T>(count);
+    } else {
+        buffer.Resize(count);
+    }
+}
+
+}  // namespace
+
+void BackgeocodingController::BackgeocodingWorker::Work(Scratch* reusable_scratch, cudaStream_t stream,
+                                                       cudaMemPool_t pool, bool pinned_staging) {
+    Scratch tile_scratch;
+    auto& scratch = reusable_scratch == nullptr ? tile_scratch : *reusable_scratch;
     CoreComputeParams core_params{};
-    std::vector<float> i_results;
-    std::vector<float> q_results;
+    core_params.stream = stream;
+    auto& i_results = scratch.secondary_output_i;
+    auto& q_results = scratch.secondary_output_q;
 
     if (!controller_->exceptions_thrown_) {
         LOGV << "I am now working. Worker: " << params_.index << " rect = [" << params_.master_input_area.x << " "
@@ -40,58 +57,69 @@ void BackgeocodingController::BackgeocodingWorker::Work() {
     }
 
     try {
+        const cuda::DrainStreamOnUnwind copy_guard(stream);
         const size_t tile_size = CheckedPixelCount(params_.master_input_area);
-        std::vector<int16_t> master_tile_i(tile_size);
-        std::vector<int16_t> master_tile_q(tile_size);
-        controller_->ReadMaster(params_.master_input_area, master_tile_i.data(), master_tile_q.data());
+        float* output_i;
+        float* output_q;
+        scratch.reference_i.resize(tile_size);
+        scratch.reference_q.resize(tile_size);
+        controller_->ReadMaster(params_.master_input_area, scratch.reference_i.data(), scratch.reference_q.data());
 
-        // TODO master conversion int16->float could be done in gdal, or possibly move to cint16 type
-        std::vector<float> out_master_tile_i(master_tile_i.begin(), master_tile_i.end());
-        std::vector<float> out_master_tile_q(master_tile_q.begin(), master_tile_q.end());
+        scratch.reference_output_i.assign(scratch.reference_i.begin(), scratch.reference_i.end());
+        scratch.reference_output_q.assign(scratch.reference_q.begin(), scratch.reference_q.end());
 
-        cuda::CudaPtr<double> device_x_points(tile_size);
-        cuda::CudaPtr<double> device_y_points(tile_size);
-        core_params.device_x_points = device_x_points.Get();
-        core_params.device_y_points = device_y_points.Get();
+        PrepareDeviceBuffer(scratch.device_range, tile_size);
+        PrepareDeviceBuffer(scratch.device_azimuth, tile_size);
+        core_params.device_x_points = scratch.device_range.Get();
+        core_params.device_y_points = scratch.device_azimuth.Get();
 
         PositionComputeResults pos_results = controller_->PositionCompute(
             params_.master_burst_index, params_.slave_burst_index, params_.master_input_area,
-            core_params.device_x_points, core_params.device_y_points);
+            core_params.device_x_points, core_params.device_y_points, stream, pool);
 
         std::vector<float> etad_results;
 
         // Position computation succeeded
         if (pos_results.slave_area.width > 0 && pos_results.slave_area.height > 0) {
-            std::vector<int16_t> slave_tile_i(pos_results.demod_size);
-            std::vector<int16_t> slave_tile_q(pos_results.demod_size);
+            int16_t* secondary_i;
+            int16_t* secondary_q;
+            if (pinned_staging) {
+                secondary_i = scratch.pinned_secondary_i.Prepare(pos_results.demod_size);
+                secondary_q = scratch.pinned_secondary_q.Prepare(pos_results.demod_size);
+            } else {
+                scratch.secondary_i.resize(pos_results.demod_size);
+                scratch.secondary_q.resize(pos_results.demod_size);
+                secondary_i = scratch.secondary_i.data();
+                secondary_q = scratch.secondary_q.data();
+            }
 
-            controller_->ReadSlave(pos_results.slave_area, slave_tile_i.data(), slave_tile_q.data());
+            controller_->ReadSlave(pos_results.slave_area, secondary_i, secondary_q);
 
-            cuda::CudaPtr<int16_t> device_slave_i(pos_results.demod_size);
-            cuda::CudaPtr<int16_t> device_slave_q(pos_results.demod_size);
-            core_params.device_slave_i = device_slave_i.Get();
-            core_params.device_slave_q = device_slave_q.Get();
+            PrepareDeviceBuffer(scratch.device_secondary_i, pos_results.demod_size);
+            PrepareDeviceBuffer(scratch.device_secondary_q, pos_results.demod_size);
+            core_params.device_slave_i = scratch.device_secondary_i.Get();
+            core_params.device_slave_q = scratch.device_secondary_q.Get();
 
-            CHECK_CUDA_ERR(cudaMemcpy(core_params.device_slave_i, slave_tile_i.data(),
-                                      pos_results.demod_size * sizeof(int16_t), cudaMemcpyHostToDevice));
-            CHECK_CUDA_ERR(cudaMemcpy(core_params.device_slave_q, slave_tile_q.data(),
-                                      pos_results.demod_size * sizeof(int16_t), cudaMemcpyHostToDevice));
+            cuda::CopyOnStream(core_params.device_slave_i, secondary_i,
+                               pos_results.demod_size * sizeof(int16_t), cudaMemcpyHostToDevice, stream);
+            cuda::CopyOnStream(core_params.device_slave_q, secondary_q,
+                               pos_results.demod_size * sizeof(int16_t), cudaMemcpyHostToDevice, stream);
 
             core_params.slave_rectangle = pos_results.slave_area;
             core_params.s_burst_index = params_.slave_burst_index;
             core_params.target_area = params_.master_input_area;
 
-            cuda::CudaPtr<double> device_demod_i(pos_results.demod_size);
-            cuda::CudaPtr<double> device_demod_q(pos_results.demod_size);
-            cuda::CudaPtr<double> device_demod_phase(pos_results.demod_size);
-            core_params.device_demod_i = device_demod_i.Get();
-            core_params.device_demod_q = device_demod_q.Get();
-            core_params.device_demod_phase = device_demod_phase.Get();
+            PrepareDeviceBuffer(scratch.demod_i, pos_results.demod_size);
+            PrepareDeviceBuffer(scratch.demod_q, pos_results.demod_size);
+            PrepareDeviceBuffer(scratch.demod_phase, pos_results.demod_size);
+            core_params.device_demod_i = scratch.demod_i.Get();
+            core_params.device_demod_q = scratch.demod_q.Get();
+            core_params.device_demod_phase = scratch.demod_phase.Get();
 
-            cuda::CudaPtr<float> device_i_results(tile_size);
-            cuda::CudaPtr<float> device_q_results(tile_size);
-            core_params.device_i_results = device_i_results.Get();
-            core_params.device_q_results = device_q_results.Get();
+            PrepareDeviceBuffer(scratch.device_output_i, tile_size);
+            PrepareDeviceBuffer(scratch.device_output_q, tile_size);
+            core_params.device_i_results = scratch.device_output_i.Get();
+            core_params.device_q_results = scratch.device_output_q.Get();
 
             cuda::CudaPtr<float> device_etad_results;
             if (controller_->HasEtadCorrection()) {
@@ -99,46 +127,82 @@ void BackgeocodingController::BackgeocodingWorker::Work() {
             }
 
             controller_->CoreCompute(core_params);
+            if (controller_->burst_sink_ && controller_->burst_sink_->DeviceResident()) {
+                controller_->burst_sink_->Publish(params_.master_input_area, scratch.reference_output_i.data(),
+                                                  scratch.reference_output_q.data(), core_params.device_i_results,
+                                                  core_params.device_q_results, stream);
+                return;
+            }
             if (controller_->HasEtadCorrection()) {
                 controller_->ComputeEtad(params_.master_burst_index, params_.slave_burst_index,
                                          params_.master_input_area, core_params.device_x_points,
                                          core_params.device_y_points, device_etad_results.Get());
             }
             LOGV << "all computations ended: " << params_.index;
-            device_slave_i.free();
-            device_slave_q.free();
-            device_demod_i.free();
-            device_demod_q.free();
-            device_demod_phase.free();
+            if (reusable_scratch == nullptr) {
+                scratch.device_secondary_i.free();
+                scratch.device_secondary_q.free();
+                scratch.demod_i.free();
+                scratch.demod_q.free();
+                scratch.demod_phase.free();
+            }
 
-            i_results.resize(tile_size);
-            q_results.resize(tile_size);
+            if (pinned_staging) {
+                output_i = scratch.pinned_output_i.Prepare(tile_size);
+                output_q = scratch.pinned_output_q.Prepare(tile_size);
+            } else {
+                i_results.resize(tile_size);
+                q_results.resize(tile_size);
+                output_i = i_results.data();
+                output_q = q_results.data();
+            }
 
-            CHECK_CUDA_ERR(cudaMemcpy(i_results.data(), core_params.device_i_results, tile_size * sizeof(float),
-                                      cudaMemcpyDeviceToHost));
-            CHECK_CUDA_ERR(cudaMemcpy(q_results.data(), core_params.device_q_results, tile_size * sizeof(float),
-                                      cudaMemcpyDeviceToHost));
+            cuda::CopyOnStream(output_i, core_params.device_i_results, tile_size * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream);
+            cuda::CopyOnStream(output_q, core_params.device_q_results, tile_size * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream);
+            cuda::WaitForCopies(stream);
             if (controller_->HasEtadCorrection()) {
                 etad_results.resize(tile_size);
                 CHECK_CUDA_ERR(cudaMemcpy(etad_results.data(), device_etad_results.Get(), tile_size * sizeof(float),
                                           cudaMemcpyDeviceToHost));
             }
 
-            device_i_results.free();
-            device_q_results.free();
+            if (reusable_scratch == nullptr) {
+                scratch.device_output_i.free();
+                scratch.device_output_q.free();
+                // Retain the original host allocation lifetime when reuse is disabled.
+                std::vector<int16_t>().swap(scratch.secondary_i);
+                std::vector<int16_t>().swap(scratch.secondary_q);
+            }
 
         } else {  // position computation failed, write out no data values.
-            i_results.resize(tile_size, controller_->output_no_data_value_);
-            q_results.resize(tile_size, controller_->output_no_data_value_);
+            if (controller_->burst_sink_) {
+                controller_->burst_sink_->Publish(params_.master_input_area, scratch.reference_output_i.data(),
+                                                  scratch.reference_output_q.data(), nullptr, nullptr, stream);
+                return;
+            }
+            i_results.assign(tile_size, controller_->output_no_data_value_);
+            q_results.assign(tile_size, controller_->output_no_data_value_);
+            output_i = i_results.data();
+            output_q = q_results.data();
             if (controller_->HasEtadCorrection()) {
                 etad_results.resize(tile_size, std::numeric_limits<float>::quiet_NaN());
             }
         }
 
-        device_x_points.free();
-        device_y_points.free();
-        controller_->WriteOutputs(params_.master_input_area, out_master_tile_i.data(), out_master_tile_q.data(),
-                                  i_results.data(), q_results.data(),
+        if (reusable_scratch == nullptr) {
+            scratch.device_range.free();
+            scratch.device_azimuth.free();
+        }
+        if (controller_->burst_sink_) {
+            controller_->burst_sink_->Publish(params_.master_input_area, scratch.reference_output_i.data(),
+                                              scratch.reference_output_q.data(), output_i, output_q, stream);
+            return;
+        }
+        controller_->WriteOutputs(params_.master_input_area, scratch.reference_output_i.data(),
+                                   scratch.reference_output_q.data(),
+                                  output_i, output_q,
                                   etad_results.empty() ? nullptr : etad_results.data());
     } catch (const std::exception& e) {
         LOGE << "Thread nr " << params_.index << " has caught exception " << e.what();
